@@ -1,12 +1,12 @@
 # Agent Link
 
-Agent Link 在同一台电脑上同步 Pi 和 Codex 的会话。比如，你在 Pi 里讨论完一个改动，可以在 Codex 中打开对应的会话镜像，接着做下去。聊天仍在各自的客户端里进行。
+Agent Link 在本机按项目目录共享 Pi、Codex 和 Antigravity 的会话。比如，你在 Pi 里讨论完一个改动，可以在 Codex 中打开同一项目的会话镜像继续聊，也可以用 Antigravity 的 `#link` 接续。
 
-**分支说明：** `main` 使用命令行管理共享；[`dev`](https://github.com/szaaaaaa/agent_link/tree/dev) 在 Windows 上提供独立的 **Agent Link** 设置窗口。
+正式版和更新记录见 [GitHub Releases](https://github.com/szaaaaaa/agent_link/releases)。仓库的默认分支是 `dev`。
 
 ## 用图形界面安装和设置（Windows x64）
 
-1. 双击 `Agent-Link-Setup.exe` 安装。安装包自带 Node，不需要打开终端。
+1. 从[最新正式版](https://github.com/szaaaaaa/agent_link/releases/latest)下载 `Agent-Link-Setup.exe` 并双击安装。安装包自带 Node，不需要打开终端。
 2. 打开 **Agent Link App → 安装插件…**；第一次点进去会提示初始化插件模式，并备份、迁移旧版 Agent Link 的安装项。
 3. **Pi Desktop**：在支持该设置的版本打开 **设置 → 集成 → Agent Link**，打开开关后重启 Pi Desktop。**Codex**：在 Agent Link App 点击「安装到 Codex」，它会注册本地市场并安装 Agent Link。重启 Codex 后按客户端提示审查 Hook。**Antigravity 桌面版（2.34+）**：点击「注册 Antigravity 桌面插件」，无需安装 Antigravity CLI。重启后从会话右上角 **⋯ → Plugins → Agent Link** 打开侧栏，选择该聊天所在的共享工作区，即可查看会话和续聊指令。在 **Customizations → Installed** 管理启停。
 4. 回到 Agent Link App，点击「选择并共享文件夹…」。插件停用时保留旧记录；重启用时可能补同步积压历史。
@@ -45,7 +45,7 @@ App 只管理共享目录和显示各端状态。插件关闭时暂停该端读�
 
 选择客户端中打开的项目目录。共享按目录启用，包含该目录**已有和新建**的会话；子目录不会自动加入，目前不能只选单个会话。停止共享只停止后续同步，已复制到客户端的会话会保留。
 
-### `main`：用命令行配置
+### 用命令行配置
 
 ```powershell
 agent-link watch 'D:\projects\example'    # 启用共享并启动后台
@@ -55,21 +55,21 @@ agent-link unwatch 'D:\projects\example'  # 停止该目录的共享
 
 把示例路径替换为你在客户端中打开的项目目录。
 
-### `dev`：用 Windows 设置窗口配置
+### 用 Windows 设置窗口配置
 
 安装后会在 Windows 桌面创建 **Agent Link** 图标，也会添加开始菜单入口。直接双击桌面图标即可打开设置窗口，不用开终端。旧版用户更新后重新运行一次 `agent-link install` 即可补上图标。在窗口中点击 **选择并共享文件夹…**。窗口会显示共享会话在两端的登记状态。需要停止时，选中目录并点击 **停止共享**。关闭窗口后，后台仍会继续同步；以上命令行操作也可用。
 
 ### 在另一端续聊
 
-在任一端完成一轮问答，等待镜像生成，再在另一端打开同一个项目，从原生会话列表找到并打开对应的镜像。Codex 镜像索引标题带 `[Sync]`；`dev` 版也为新建的 Pi 镜像添加此标记。另开一条空白会话不会自动接上已有历史。
+在 Pi 或 Codex 完成一轮问答，等待镜像生成，再在另一端打开同一个项目，从原生会话列表打开带 `[Sync]` 的镜像。要在 Antigravity 接续，从侧栏或 `agent-link status <项目目录>` 找到会话 ID，在同一个项目里发送 `#link <thread_id>`。
 
 后台默认不随 Windows 登录启动。如需登录时自动启动，安装时使用 `agent-link install --autostart`。
 
 ## 会话已登记，为什么还看不到？
 
-- **在会话列表找不到镜像：** 先确认两端打开的是同一个项目目录，再重新打开项目或客户端。`dev` 设置窗口里的「已登记」表示镜像已写入目标端会话目录，Codex 的镜像索引也已登记；客户端界面可能还未刷新。若 Codex 显示「待索引」，先打开一次 Codex，让它初始化本地索引。`main` 上如果 `agent-link status` 返回 `codex resume <id>`，可以按这条提示从 Codex CLI 打开对应会话。
+- **在会话列表找不到镜像：** 先确认两端打开的是同一个项目目录，再重新打开项目或客户端。设置窗口里的「已登记」表示镜像已写入目标端会话目录，Codex 的镜像索引也已登记；客户端界面可能还未刷新。若 Codex 显示「待索引」，先打开一次 Codex，让它初始化本地索引。若 `agent-link status` 返回 `codex resume <id>`，可以从 Codex CLI 执行该命令打开对应会话。
 - **打开了镜像，但看不到最新问答：** 支持此集成的 Windows Pi Desktop 会在当前会话空闲时自动补写并刷新；生成时等待，分叉时暂停。Pi CLI 可用 `/sync`。Codex 占用会话时，[已信任的 Hook](integrations/codex-hooks/README.md) 会在下次提问时带入待同步上下文。释放文件后后台会自动补写；等 Agent Link 显示「已补齐」，再打开 Codex 的原会话查看问答。
-- **两个客户端从同一个旧进度各聊了一轮：** Agent Link 可能将该会话标记为「已分叉」，并暂停该会话的同步。在 `dev` 设置窗口中，选中「已分叉」的会话，点击「选择保留分支…」，选择要沿用的客户端并确认。原有分支记录会保留。使用 `main` 或需要填写合并结论时，参见[命令行分叉处理说明](docs/windows-mvp-acceptance.md#分叉后怎么操作)。
+- **两个客户端从同一个旧进度各聊了一轮：** Agent Link 可能将该会话标记为「已分叉」，并暂停该会话的同步。在设置窗口中，选中「已分叉」的会话，点击「选择保留分支…」，选择要沿用的客户端并确认。原有分支记录会保留。需要从命令行选择分支或填写合并结论时，参见[命令行分叉处理说明](docs/windows-mvp-acceptance.md#分叉后怎么操作)。
 - **用了自定义会话目录：** Agent Link 和客户端需指向同一套会话目录。默认读取 `~/.pi/agent/sessions` 和 `~/.codex/sessions`；可用 `PI_CODING_AGENT_SESSION_DIR`、`PI_CODING_AGENT_DIR` 或 `CODEX_HOME` 覆盖。Pi 项目设置中的 `sessionDir` 不会被 Agent Link 自动读取。更改后台的环境变量后需重启后台服务。
 
 ## 数据与兼容性
