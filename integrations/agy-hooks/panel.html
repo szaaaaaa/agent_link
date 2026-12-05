@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Link</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; color: var(--color-text-primary, CanvasText); background: var(--color-background-primary, Canvas); font: 14px/1.6 "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+  main { max-width: 32rem; margin-inline: auto; padding: clamp(1.25rem, 5vw, 2.5rem); }
+  header { border-block-start: 2px solid currentColor; padding-block: .8rem 1.15rem; }
+  h1 { margin: 0; font-size: 1.65rem; font-weight: 650; letter-spacing: -.04em; }
+  p { margin: .35rem 0 0; }
+  label { display: block; font-weight: 650; }
+  .controls { display: flex; gap: .5rem; margin-block: .35rem .9rem; }
+  select, button, input { box-sizing: border-box; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: .4rem; color: inherit; background: transparent; padding: .42rem .55rem; font: inherit; }
+  select { min-width: 0; flex: 1; }
+  option { color: CanvasText; background: Canvas; }
+  button { cursor: pointer; white-space: nowrap; }
+  :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  input { width: 100%; font-family: Consolas, monospace; }
+  ul { list-style: none; padding: 0; margin: 0 0 1rem; }
+  li { padding-block: .8rem; border-block-start: 1px solid color-mix(in srgb, currentColor 24%, transparent); }
+  li strong { display: block; margin-bottom: .35rem; overflow-wrap: anywhere; }
+  .note { margin: 0 0 .8rem; }
+  [hidden] { display: none; }
+  footer { border-block-start: 1px solid color-mix(in srgb, currentColor 24%, transparent); padding-block-start: .8rem; font-size: .86rem; }
+</style>
+<main>
+  <header>
+    <h1>Agent Link</h1>
+    <p>在 Antigravity 里接着聊 Pi 或 Codex 的会话。</p>
+  </header>
+  <label for="workspace">共享工作区</label>
+  <div class="controls">
+    <select id="workspace" disabled><option value="">选择当前会话所在的共享目录</option></select>
+    <button id="refresh" type="button" disabled>刷新</button>
+  </div>
+  <p id="status" class="note" role="status">正在连接 Agent Link…</p>
+  <ul id="threads" aria-label="共享会话"></ul>
+  <footer>在同一工作区的聊天里发送续聊指令，已有历史会在该轮进入模型。在 Windows 桌面版启用离线补写后，完全退出 Antigravity，等 Agent Link 显示「已补齐」再打开同一聊天查看完整问答。</footer>
+</main>
+<script>
+  const workspace = document.querySelector("#workspace");
+  const refresh = document.querySelector("#refresh");
+  const status = document.querySelector("#status");
+  const threads = document.querySelector("#threads");
+  const pending = new Map();
+  let nextId = 0;
+  let revision = 0;
+
+  function post(method, params, id) {
+    window.parent.postMessage({ jsonrpc: "2.0", method, params, id }, "*");
+  }
+
+  function request(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++nextId;
+      const timeout = setTimeout(() => { pending.delete(id); reject(new Error("连接超时")); }, 8000);
+      pending.set(id, (message) => {
+        clearTimeout(timeout);
+        if (message.error) reject(new Error("Antigravity 无法打开 Agent Link。"));
+        else resolve(message.result);
+      });
+      post(method, params, id);
+    });
+  }
+
+  window.addEventListener("message", ({ source, data }) => {
+    if (source !== window.parent || data?.jsonrpc !== "2.0") return;
+    const finish = pending.get(data.id);
+    if (finish) { pending.delete(data.id); finish(data); }
+  });
+
+  async function sessions(path) {
+    const result = await request("tools/call", { name: "agent_link_sessions",
+      arguments: { key: "__PANEL_KEY__", ...(path ? { workspace: path } : {}) } });
+    const data = JSON.parse(result.content[0].text);
+    if (result.isError) throw new Error(data.error);
+    return data;
+  }
+
+  async function showThreads() {
+    const current = ++revision;
+    threads.replaceChildren();
+    const path = workspace.value;
+    if (!path) { status.textContent = "请选择当前会话所在的共享工作区。"; return; }
+    status.textContent = "正在读取共享会话…";
+    try {
+      const { threads: rows } = await sessions(path);
+      if (current !== revision) return;
+      status.textContent = rows.length ? "复制续聊指令，在这个工作区的聊天里发送。" : "这个目录还没有已同步的会话。";
+      for (const row of rows) {
+        const item = document.createElement("li");
+        const title = document.createElement("strong");
+        title.textContent = row.title;
+        item.append(title);
+        if (row.status === "SYNCED") {
+          const command = document.createElement("input");
+          command.readOnly = true;
+          command.value = "#link " + row.id;
+          command.setAttribute("aria-label", row.title + "的续聊指令");
+          command.addEventListener("focus", () => command.select());
+          item.append(command);
+        } else item.append(row.status === "DIVERGED" ? "会话已分叉，请在 Agent Link 设置里处理。" : "会话同步已暂停。");
+        threads.append(item);
+      }
+    } catch (error) { if (current === revision) status.textContent = error.message; }
+  }
+
+  async function loadWorkspaces() {
+    workspace.disabled = refresh.disabled = true;
+    const selected = workspace.value;
+    ++revision;
+    threads.replaceChildren();
+    status.textContent = "正在读取共享工作区…";
+    try {
+      const { workspaces } = await sessions();
+      workspace.options.length = 1;
+      for (const path of workspaces) workspace.add(new Option(path, path));
+      workspace.value = workspaces.includes(selected) ? selected : workspaces.length === 1 ? workspaces[0] : "";
+      workspace.disabled = workspaces.length === 0;
+      if (workspaces.length) await showThreads();
+      else status.textContent = "还没有共享工作区。请先在 Windows 的 Agent Link 设置中添加目录。";
+    } catch (error) { status.textContent = error.message; }
+    finally { refresh.disabled = false; }
+  }
+
+  workspace.addEventListener("change", showThreads);
+  refresh.addEventListener("click", loadWorkspaces);
+  request("ui/initialize", { protocolVersion: "2026-01-26",
+    appInfo: { name: "Agent Link", version: "0.1.0" }, appCapabilities: {} }).then(({ hostContext }) => {
+    if (hostContext?.theme === "dark" || hostContext?.theme === "light") {
+      document.documentElement.style.colorScheme = hostContext.theme;
+    }
+    post("ui/notifications/initialized", {});
+    return loadWorkspaces();
+  }).catch((error) => { status.textContent = error.message; });
+</script>
+</html>

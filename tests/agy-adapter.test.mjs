@@ -47,8 +47,8 @@ test("Antigravity Hook wire shape preserves all workspace candidates and fails o
   assert.deepEqual(defaultAgyReply("Stop"), { decision: "stop" });
   assert.deepEqual(defaultAgyReply("SessionStart"), {});
   assert.deepEqual(defaultAgyReply("PreInvocation"), {});
-  assert.deepEqual(agyInjection("", "Pick a session"), {
-    injectSteps: [{ systemMessage: { systemMessage: "", metadata: { user_markdown: "Pick a session" } } }],
+  assert.deepEqual(agyInjection("History to continue"), {
+    injectSteps: [{ systemMessage: { systemMessage: "History to continue" } }],
   });
 });
 

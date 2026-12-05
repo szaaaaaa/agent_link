@@ -41,9 +41,10 @@ const mock = createServer(async (req, res) => {
 });
 
 const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(root, "appdata"),
-  LOCALAPPDATA: join(root, "local"), AGENT_LINK_HOME: dir, AGENT_LINK_AGY_FIRST_INVOCATION: "0",
+  LOCALAPPDATA: join(root, "local"), AGENT_LINK_DESKTOP_DIR: join(root, "desktop"), AGENT_LINK_HOME: dir,
   PI_CODING_AGENT_DIR: join(root, "pi"), PI_CODING_AGENT_SESSION_DIR: join(root, "pi", "sessions"),
   CODEX_HOME: join(root, "codex"), GEMINI_API_KEY: "dummy-fixture" };
+delete env.AGENT_LINK_AGY_FIRST_INVOCATION;
 const run = (exe, args) => exec(exe, args, { env, cwd: workspace, timeout: 20_000, windowsHide: true });
 const agentLink = async (...args) => JSON.parse((await run(node, [cli, ...args])).stdout);
 const prompt = async (text, cont = false) => JSON.parse((await run(agy, ["--print-timeout", "12s", "--output-format", "json",
@@ -65,7 +66,14 @@ try {
   await writeFile(join(workspace, "sample.txt"), "A read-only fixture.\n");
   await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
   env.GOOGLE_GEMINI_BASE_URL = `http://127.0.0.1:${mock.address().port}`;
-  await agentLink("install");
+  if (process.env.VERIFY_AGY_PLUGIN === "1" && process.platform === "win32") {
+    await agentLink("prepare-app");
+    await agentLink("plugin-setup", "antigravity");
+    await run(agy, ["plugin", "disable", "agent-link"]);
+    assert.equal((await agentLink("status")).agents.antigravity, false);
+    await run(agy, ["plugin", "enable", "agent-link"]);
+    assert.equal((await agentLink("status")).agents.antigravity, true);
+  } else await agentLink("install");
   await agentLink("watch", workspace);
   const version = (await run(agy, ["--version"])).stdout.trim();
   const first = await prompt("CLI fixture first question.");
@@ -113,7 +121,9 @@ try {
       (await readFile(join(dir, "turns", thread.thread_id + ".jsonl"), "utf8")).trim().split("\n").length === 3 ? rows[0] : null;
   });
   assert.equal(latest.status, "SYNCED");
-  console.log(`Verified Antigravity CLI ${version}: real Stop ingestion, full answer recovery, invocation 0/1, and #link history in the model request.`);
+  assert.equal(latest.antigravity_delivery_pending, 0);
+  assert.equal(latest.bindings.find((b) => b.agent === "antigravity").native_timeline, "unsupported");
+  console.log(`Verified Antigravity CLI ${version}: real Stop ingestion, full answer recovery, invocation 0/1, and confirmed #link delivery.`);
 } finally {
   mock.close();
   if (workspace) {

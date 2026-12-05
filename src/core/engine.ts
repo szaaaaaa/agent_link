@@ -75,6 +75,7 @@ export class Engine {
     private scan?: () => Promise<ReadonlyMap<string, Stats>>,
     private project?: (engine: Engine, threadId: string, allow: () => boolean) => Promise<void>,
     private collect?: (engine: Engine) => Promise<void>,
+    private agentEnabled: (agent: Agent) => boolean = () => true,
   ) {}
 
   serial<T>(run: () => T | Promise<T>): Promise<T> {
@@ -103,6 +104,7 @@ export class Engine {
       const workspace = this.workspace(thread);
       if (!workspace || thread.status !== "DIVERGED") throw new Error("Thread is not DIVERGED in an enabled workspace");
       for (const binding of this.bindings(threadId)) {
+        if (!this.agentEnabled(binding.agent)) continue;
         const adapter = this.adapters[binding.agent];
         if (!adapter || binding.mirror_pending) continue;
         const snapshot = await lstat(binding.native_path);
@@ -426,6 +428,7 @@ export class Engine {
   private async fanout(thread: Thread, workspace: string, bindings: Binding[]): Promise<void> {
     let allowed = false;
     for (const binding of bindings) {
+      if (!this.agentEnabled(binding.agent)) continue;
       const adapter = this.adapters[binding.agent];
       if (!adapter?.withWritable || !adapter.encode || binding.last_written_turn_id === thread.head_turn_id) continue;
       await adapter.withWritable(binding, async () => {
@@ -460,6 +463,7 @@ export class Engine {
       const bindings = this.bindings(thread.thread_id);
       let safe = true;
       for (const binding of bindings) {
+        if (!this.agentEnabled(binding.agent)) continue;
         const adapter = this.adapters[binding.agent];
         if (!adapter) continue;
         const snapshot = ready?.get(binding.native_path);

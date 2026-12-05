@@ -57,9 +57,8 @@ export function defaultAgyReply(event: AgyEvent) {
   return event === "Stop" ? { decision: "stop" as const } : {};
 }
 
-export function agyInjection(content: string, userMarkdown?: string) {
-  return { injectSteps: [{ systemMessage: { systemMessage: content,
-    ...(userMarkdown ? { metadata: { user_markdown: userMarkdown } } : {}) } }] };
+export function agyInjection(content: string) {
+  return { injectSteps: [{ systemMessage: { systemMessage: content } }] };
 }
 
 export interface AgyCursor { byteOffset: number; fullByteOffset: number }
@@ -67,6 +66,7 @@ interface AgyTurn extends NativeTurn {
   anchor: string;
   lastStep: number;
   cursor: AgyCursor;
+  deliveryMarker?: string;
 }
 
 function parseStep(text: string, at: number) {
@@ -121,13 +121,13 @@ export async function agyUserBoundary(path: string, input: string, offset: numbe
   if (!transcriptPath(path)) throw new Error("Expected an absolute transcript.jsonl path");
   const info = await snapshot(path);
   if (`${info.dev}:${info.ino}` !== key) return null;
-  let latest: { step: number; offset: number; body?: string } | undefined;
+  let latest: { step: number; body?: string } | undefined;
   let end = offset;
   for await (const line of readJsonlLines(path, offset, info)) {
     if (line.text === null) return null;
     const step = parseStep(line.text, line.startOffset);
     end = line.endOffset;
-    if (step.type === "USER_INPUT") latest = { step: step.step_index, offset: line.startOffset,
+    if (step.type === "USER_INPUT") latest = { step: step.step_index,
       body: step.status === "DONE" && typeof step.content === "string" ? userText(step.content) : undefined };
   }
   const text = (value: string) => value.replaceAll("\r\n", "\n").trim();
@@ -138,6 +138,7 @@ export async function agyUserBoundary(path: string, input: string, offset: numbe
 // Call after a normal Stop. Only yielded turns have cursor positions safe to commit together.
 export async function* readAgyTranscript(
   path: string, cursor: AgyCursor = { byteOffset: 0, fullByteOffset: 0 }, stop?: { bytes: number; key: string },
+  importedUsers?: ReadonlySet<number>,
 ): AsyncGenerator<AgyTurn> {
   if (!transcriptPath(path)) throw new Error("Expected an absolute transcript.jsonl path");
   if (!index(cursor.byteOffset) || !index(cursor.fullByteOffset)) throw new RangeError("Invalid Antigravity cursor");
@@ -175,7 +176,7 @@ export async function* readAgyTranscript(
     }
   };
 
-  let current: { start: number; user: string; answer?: string; tools: ToolEvent[] } | undefined;
+  let current: { start: number; user: string; answer?: string; marker?: string; tools: ToolEvent[] } | undefined;
   let byteOffset = cursor.byteOffset;
   let lastStep = -1;
   const finish = (): AgyTurn | undefined => current?.answer ? {
@@ -194,6 +195,15 @@ export async function* readAgyTranscript(
         const prior = finish();
         if (prior) yield prior;
         current = undefined;
+        if (importedUsers?.has(step.step_index)) {
+          byteOffset = line.endOffset;
+          lastStep = step.step_index;
+          continue;
+        }
+      }
+      if (current && !current.answer && step.type === "SYSTEM_MESSAGE" && step.source === "SYSTEM_SDK" &&
+          step.status === "DONE" && typeof step.content === "string") {
+        current.marker ??= /(?:^|\n)<SYSTEM_MESSAGE>\r?\nThe following system message was injected by a PreInvocation hook:\r?\n<!-- agent-link-agy:([a-f0-9]{32}) -->\r?\n/.exec(step.content)?.[1];
       }
       if ((user || step.type === "PLANNER_RESPONSE" && current) && step.status === "DONE") {
         const fields = Array.isArray(step.truncated_fields) ? step.truncated_fields : [];
@@ -217,7 +227,8 @@ export async function* readAgyTranscript(
       lastStep = step.step_index;
     }
     const last = byteOffset === end ? finish() : undefined;
-    if (last) yield last;
+    // Only the last user step belongs to this normal Stop; earlier steps may have been canceled.
+    if (last) yield stop && current?.marker ? { ...last, deliveryMarker: current.marker } : last;
   } finally {
     await full?.return(undefined);
   }

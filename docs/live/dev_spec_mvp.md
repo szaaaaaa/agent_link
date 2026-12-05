@@ -317,19 +317,17 @@ CREATE TABLE native_writes (
    - 若当前目录存在可接续会话，返回 `{"injectSteps":[{"systemMessage":{"systemMessage":"","metadata":{"user_markdown":"…"}}}]}`，列出最近 3 条跨端会话的短号、标题与来源，并说明「如需接续，发送 `#link <短号>` 或 `#link latest`」；
    - **M3 实测**：CLI 1.5.16 拒绝 `metadata.user_markdown`，CLI 改用 `agent-link status` 查看列表，实际历史仍经普通 `systemMessage` 注入。2.0 / IDE 的提示渲染和模型可见性待实测。
 2. **`PreInvocation` Hook（显式 `#link` 绑定 / 已绑定窗口增量拉取）**
-   - **只在本轮首次模型调用时执行**：`invocationNum` 不是本轮首次调用值时直接返回 `{}`。同一轮工具循环中模型会被多次调用，不做此限制会把 Agent 自己刚改的文件误判为「其他 Agent 修改」，反复注入失效提醒，导致工具调用死循环。起始值待实测确认；开发期通过 Daemon 启动环境 `AGENT_LINK_AGY_FIRST_INVOCATION` 显式设定，未设时不注入。另按 transcript 当前用户 step 去重。
+   - **只在本轮首次模型调用时执行**：`invocationNum` 不是本轮首次调用值时直接返回 `{}`。同一轮工具循环中模型会被多次调用，不做此限制会把 Agent 自己刚改的文件误判为「其他 Agent 修改」，反复注入失效提醒，导致工具调用死循环。默认使用官方协议的起始值 `0`；如客户端版本有差异，可通过 Daemon 启动环境 `AGENT_LINK_AGY_FIRST_INVOCATION` 覆盖。另按 transcript 当前用户 step 去重。
    - **工作区校验**：当前目录必须命中白名单，且与目标会话的 `threads.workspace_key` 相等；不一致时不绑定、不注入，仅返回一条 `user_markdown` 提示「该会话属于其他工作目录」。
    - **`#link` 解析**：`lastUserInput` 中匹配 `#link <thread_id | 短号 | thread_id 唯一前缀 | latest>`，在当前工作区内解析出目标 `thread_id`。
-   - **情况 A（收到 `#link`，无论当前窗口是否已绑定）**：
-     - 在一个事务内：删除 `agent='antigravity'` 且 `native_session_id = conversationId` 的旧绑定（窗口原来作为独立会话运行时，原逻辑会话保留，Pi/Codex 中的副本不受影响），删除目标线程现有的 Antigravity 绑定（旧窗口随之解绑，之后若继续发言按纯净新会话处理），再插入新绑定；
-     - 新绑定的 `last_native_cursor` 设为本条 `#link` 用户输入之前的 step，保证此窗口此前的问答不会被并入目标会话；
-     - 按 3.3 预算组装历史与改动摘要，通过 `injectSteps` 返回 `systemMessage`（文本为 `<agent_link_history>` 数据块，`metadata.user_markdown` 显示一行「已接续 th_xx，带入 N 轮」），`last_written_turn_id` 与 `last_seen_turn_id` 同时前移。
-   - **情况 B（无 `#link`，窗口已绑定）**：查询 `last_seen_turn_id` 之后的 `active` 轮次，并按 5.1 比对 HEAD 与工作区指纹；均无变化返回 `{}`；否则组装增量与 `<workspace_state_reset>` 块注入，两个游标前移。线程处于 `DIVERGED` 时只注入 `[fork]` 状态提示，不注入对端分支内容。
+   - **情况 A（收到 `#link`）**：按 3.3 预算渲染目标历史，带一次性标记通过 `systemMessage` 返回。持久化待确认投递（窗口、用户 step、标记、目标线程及发出时的主干），此时旧绑定和游标均不变。
+   - **情况 B（无 `#link`，窗口已绑定）**：从 `last_seen_turn_id` 计算未读轮次和 Git 提醒；没有变化则返回 `{}`。其余走相同的待确认投递。线程处于 `DIVERGED` 时不注入对端分支内容。
    - **情况 C（无 `#link`，窗口未绑定）**：返回 `{}`，保持纯净新会话。
 3. **`Stop` Hook（出站：Antigravity -> Pi & Codex）**
    - 读取 `{conversationId, workspacePaths, cwd, transcriptPath, terminationReason}`；
    - **正常结束判定**：`terminationReason` 属于 `["NO_TOOL_CALL", "model_stop"]`（兼容不同版本的取值）时执行入账；其他原因（用户取消、出错、达到调用上限等）不入账、不推进游标，本轮内容在下次正常结束时随增量一起读入；
-   - 若该 `conversationId` 尚未绑定（纯净新建的会话），创建新的逻辑 `thread_id` 并绑定，游标从 transcript 起点开始；
+   - 正常 Stop 的最后一条完整轮次，只有在该步的 `SYSTEM_SDK` 系统注入记录中找到标记才算确认。用确认的轮次作为新问答父节点；没有证据时用原基线。换绑只在目标头和绑定未变、相关线程未分叉时提交，保留原逻辑历史。其它未绑定轮次作为独立会话入账。
+   - Hook 只确认模型上下文，不能推进外端原生问答的时间线游标。Antigravity CLI 1.5.21 已验证确认协议；未发现受支持的原生助手回答追加接口，Desktop/IDE 仍待验收。
    - **transcript 解析**：从 `last_byte_offset` 增量读取 `transcript.jsonl` 中的 `USER_INPUT` 与 `PLANNER_RESPONSE`。CLI 1.5.16 的 Hook `transcriptPath` 指向同目录的 `transcript_full.jsonl`，入账前会归一到主文件：
      - 用户正文剥离客户端包装（如 `<USER_REQUEST>…</USER_REQUEST>` 外壳内取正文，丢弃 `<ADDITIONAL_METADATA>` 等附加块）及 `#link` 指令；
      - 一轮的助手回复取该轮最后一条带文本内容的 `PLANNER_RESPONSE`，工具调用摘要取自该轮各步 `tool_calls`；
@@ -361,7 +359,7 @@ CREATE TABLE native_writes (
 
 - **父节点取「该端模型已读到」的进度，而不是「已写入文件」的进度**：
   - Pi：按 4.1 沿 `parentId` 链精确回溯；
-  - Antigravity：取该窗口绑定的 `last_seen_turn_id`（即最近一次注入或入账的轮次）；
+  - Antigravity：取该窗口绑定的 `last_seen_turn_id`；当前轮有正常 Stop 和匹配的系统注入标记时，以该投递确认的位置作为父节点；
   - Codex：已打开的线程不能热加载外部问答。前轮以 `last_seen_turn_id` 为基线；当前轮若持久化了匹配的 Hook 交付标记，则以该标记认领的进度为父节点。磁盘有新字节不能直接当作模型已读。
 - **判定条件**：新轮次的 `parent_turn_id != threads.head_turn_id` 时进入分叉。由于父节点由源端已读进度决定，多端积压的处理顺序不影响结论。
 - **非破坏处理**：

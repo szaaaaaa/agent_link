@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { autostartPlan } from "../dist/autostart.js";
@@ -14,14 +16,15 @@ const json = (path) => JSON.parse(read(path));
 
 function sandbox(t) {
   const home = mkdtempSync(join(tmpdir(), "agent link install-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 4 }));
   const dir = join(home, "Agent Link Data");
   const piHome = join(home, "Pi custom home");
   const config = join(home, ".gemini", "config", "hooks.json");
+  const codexHome = join(home, "Codex custom home");
   const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"),
-    AGENT_LINK_HOME: dir, PI_CODING_AGENT_DIR: piHome };
-  return { home, dir, config, pi: join(piHome, "extensions", "agent-link.ts"), env,
-    install: () => spawnSync(process.execPath, [cli, "install"], { env, encoding: "utf8" }) };
+    AGENT_LINK_DESKTOP_DIR: join(home, "共享桌面"), AGENT_LINK_HOME: dir, PI_CODING_AGENT_DIR: piHome, CODEX_HOME: codexHome };
+  return { home, dir, config, codexHooks: join(codexHome, "hooks.json"), pi: join(piHome, "extensions", "agent-link.ts"), env,
+    install: (...flags) => spawnSync(process.execPath, [cli, "install", ...flags], { env, encoding: "utf8" }) };
 }
 
 function shell(command, cwd, input, env) {
@@ -45,6 +48,17 @@ test("install merges named hooks, preserves existing state and runs the installe
   if (process.platform === "win32") {
     assert.equal(output.settings_shortcut, join(box.env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs", "Agent Link.lnk"));
     assert.ok(existsSync(output.settings_shortcut));
+    assert.equal(output.desktop_shortcut, join(box.env.AGENT_LINK_DESKTOP_DIR, "Agent Link.lnk"));
+    const inspect = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+      `$shell = New-Object -ComObject WScript.Shell; $link = $shell.CreateShortcut($env:TEST_SHORTCUT);
+      @{ target = $link.TargetPath; args = $link.Arguments; icon = $link.IconLocation } | ConvertTo-Json -Compress`],
+      { env: { ...box.env, TEST_SHORTCUT: output.desktop_shortcut }, encoding: "utf8", timeout: 5000 });
+    assert.equal(inspect.status, 0, inspect.stderr);
+    const link = JSON.parse(inspect.stdout);
+    assert.match(link.target, /powershell\.exe$/i);
+    assert.match(link.args, /-WindowStyle Hidden.*settings\.ps1"/);
+    assert.ok(link.args.endsWith(`-Launcher "${join(box.dir, "launcher.cjs")}"`));
+    assert.match(link.icon, /agent-link\.ico,0$/);
   }
   assert.equal(read(join(box.dir, "hooks.before-agent-link.json")), previous);
   assert.equal(read(join(box.dir, "config.json")), '{"workspaces":[]}\n');
@@ -71,6 +85,236 @@ test("install merges named hooks, preserves existing state and runs the installe
   assert.equal(read(join(box.dir, "config.json")), configText);
 });
 
+test("native plugin mode gates scanning and mirroring by the live settings", async (t) => {
+  const box = sandbox(t);
+  const result = box.install("--app-only");
+  assert.equal(result.status, 0, result.stderr);
+  const { pi_package: pkg } = JSON.parse(result.stdout);
+  for (const path of [box.pi, box.config, box.codexHooks]) assert.equal(existsSync(path), false);
+  const cliCall = (...args) => spawnSync(process.execPath, [cli, ...args],
+    { env: box.env, encoding: "utf8", timeout: 15_000 });
+  const status = () => {
+    const result = cliCall("status");
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  try {
+    assert.deepEqual(status().agents, { pi: false, codex: false, antigravity: false });
+  const put = (path, data) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, data); };
+  const pi = join(box.env.PI_CODING_AGENT_DIR, "settings.json");
+  const codex = join(box.env.CODEX_HOME, "config.toml");
+  const agy = join(dirname(box.config), "config.json");
+  put(pi, JSON.stringify({ packages: [pkg] }));
+  put(codex, '[plugins."agent-link@agent-link-local"]\nenabled = true\n');
+  put(join(dirname(agy), "plugins", "agent-link", "plugin.json"), '{"name":"agent-link"}');
+  assert.deepEqual(status().agents, { pi: true, codex: true, antigravity: true });
+  put(pi, JSON.stringify({ packages: [{ source: pkg, extensions: ["-integrations/pi-extension/index.ts"] }] }));
+  put(codex, '[plugins."agent-link@agent-link-local"]\nenabled = false\n');
+  put(agy, '{"plugins":{"agent-link":{"enabled":false}}}');
+  assert.deepEqual(status().agents, { pi: false, codex: false, antigravity: false });
+  const work = join(box.home, "project");
+  mkdirSync(work);
+  assert.equal(cliCall("watch", work).status, 0);
+  const fixture = read(fileURLToPath(new URL("./fixtures/pi-native.jsonl", import.meta.url))).split("\n");
+  fixture[0] = JSON.stringify({ ...JSON.parse(fixture[0]), cwd: work });
+  put(join(box.env.PI_CODING_AGENT_DIR, "sessions", "test.jsonl"), fixture.join("\n"));
+  await delay(1550);
+  assert.equal(status().threads.length, 0);
+  put(pi, JSON.stringify({ packages: [pkg] }));
+  for (let i = 0; i < 20 && !status().threads.length; i++) await delay(100);
+  const [thread] = status().threads;
+  assert.deepEqual(thread?.bindings.map((b) => b.agent), ["pi"]);
+  const blocked = cliCall("sync-offline", thread.thread_id, "codex", "--closed");
+  assert.equal(blocked.status, 1);
+  if (process.platform === "win32") assert.match(blocked.stderr, /plugin is disabled/);
+  assert.equal(box.install().status, 1);
+  } finally { cliCall("daemon", "stop"); }
+});
+
+test("GUI initialization migrates only managed hooks and prepares Codex without a PATH shim", { skip: process.platform !== "win32" }, (t) => {
+  const box = sandbox(t);
+  const installed = box.install("--codex-hook");
+  assert.equal(installed.status, 0, installed.stderr);
+  const preserve = { "my-hook": { enabled: false } };
+  const before = { ...json(box.config), ...preserve };
+  writeFileSync(box.config, JSON.stringify(before));
+  const settings = join(box.env.PI_CODING_AGENT_DIR, "settings.json");
+  writeFileSync(settings, JSON.stringify({ packages: ["npm:other"], theme: "dark" }));
+  const codex = json(box.codexHooks);
+  const custom = { hooks: [{ type: "command", command: "echo personal" }] };
+  codex.hooks.UserPromptSubmit.push(custom);
+  writeFileSync(box.codexHooks, JSON.stringify(codex));
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args],
+    { env: box.env, encoding: "utf8", timeout: 15_000 });
+  const prepared = run("prepare-app");
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.equal(existsSync(box.pi), false);
+  const { pi_package } = JSON.parse(prepared.stdout);
+  assert.deepEqual(json(settings), { packages: ["npm:other", pi_package], theme: "dark" });
+  assert.deepEqual(json(box.config), preserve);
+  assert.deepEqual(json(box.codexHooks).hooks.UserPromptSubmit, [custom]);
+  assert.deepEqual(json(join(box.dir, "agy-hooks.before-plugin-mode.json")), before);
+  assert.deepEqual(json(join(box.dir, "codex-hooks.before-plugin-mode.json")), codex);
+
+  const exe = join(box.home, "fake codex.js");
+  const argsFile = join(box.home, "args.json");
+  writeFileSync(exe, `require("node:fs").appendFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n`);
+  assert.equal(run("plugin-setup", "codex", exe).status, 0);
+  const root = join(box.dir, "native-plugins");
+  assert.deepEqual(read(argsFile).trim().split("\n").map(JSON.parse),
+    [["plugin", "marketplace", "add", root], ["plugin", "add", "agent-link@agent-link-local"]]);
+  assert.equal(json(join(root, ".agents", "plugins", "marketplace.json")).plugins[0].source.path, "./codex");
+  const command = json(join(root, "codex", "hooks", "hooks.json")).hooks.UserPromptSubmit[0].hooks[0].command;
+  assert.match(command, /node\.exe".*launcher\.cjs" hook CodexPrompt/);
+  const hook = shell(command, box.home, "{}", box.env);
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.deepEqual(JSON.parse(hook.stdout), {});
+});
+
+test("Antigravity setup registers the desktop menu view without installing the CLI", { skip: process.platform !== "win32" }, (t) => {
+  const box = sandbox(t);
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { env: box.env, encoding: "utf8", timeout: 15_000 });
+  const initialized = run("prepare-app");
+  assert.equal(initialized.status, 0, initialized.stderr);
+  const registration = run("plugin-setup", "antigravity");
+  assert.equal(registration.status, 0, registration.stderr);
+  const plugin = join(dirname(box.config), "plugins", "agent-link");
+  assert.equal(JSON.parse(registration.stdout).plugin_path, plugin);
+  assert.equal(json(join(plugin, "plugin.json")).displayName, "Agent Link");
+  assert.equal(existsSync(box.config), false);
+  const hook = json(join(plugin, "hooks.json"))["agent-link"].Stop[0].command;
+  assert.deepEqual(JSON.parse(shell(hook, box.home, "{}", box.env).stdout), { decision: "stop" });
+
+  const { command, args } = json(join(plugin, "mcp_config.json")).mcpServers.panel;
+  assert.equal(command, process.execPath);
+  const requests = [
+    ["initialize", { protocolVersion: "2025-06-18" }],
+    ["tools/list"],
+    ["tools/call", { name: "agent_link", arguments: {} }],
+    ["resources/read", { uri: "ui://agent-link/panel.html" }],
+    ["resources/read", { uri: "file:///not-readable" }],
+  ];
+  const panel = spawnSync(command, args, { cwd: box.home, env: box.env, encoding: "utf8", timeout: 5000,
+    input: requests.map(([method, params], id) => JSON.stringify({ jsonrpc: "2.0", id, method, params })).join("\n") + "\n" });
+  assert.equal(panel.status, 0, panel.stderr);
+  const [init, tools, call, resource, rejected] = panel.stdout.trim().split("\n").map(JSON.parse);
+  assert.equal(init.result.protocolVersion, "2025-06-18");
+  const meta = tools.result.tools[0]._meta;
+  assert.deepEqual(meta["com.google.antigravity/ui"].entrypoints, [{ type: "aux_pane", title: "Agent Link" }]);
+  assert.equal(meta.ui.resourceUri, resource.result.contents[0].uri);
+  assert.equal(resource.result.contents[0].mimeType, "text/html;profile=mcp-app");
+  assert.match(resource.result.contents[0].text, /id="workspace"/);
+  assert.match(call.result.content[0].text, /#link latest/);
+  assert.equal(rejected.error.code, -32602);
+
+  const config = join(dirname(box.config), "config.json");
+  const enabled = '{"plugins":{"agent-link":{"enabled":false},"other":{"enabled":true}}}';
+  writeFileSync(config, enabled);
+  assert.equal(run("plugin-setup", "antigravity").status, 0);
+  assert.equal(read(config), enabled);
+
+  const manifest = join(plugin, "plugin.json");
+  writeFileSync(manifest, '{"name":"agent-link","displayName":"Unmanaged"}');
+  assert.match(run("plugin-setup", "antigravity").stderr, /拒绝覆盖/);
+  assert.equal(json(manifest).displayName, "Unmanaged");
+});
+
+test("Antigravity's panel returns titles only for the selected shared workspace", { skip: process.platform !== "win32", timeout: 15000 }, async (t) => {
+  const box = sandbox(t);
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { env: box.env, encoding: "utf8", timeout: 5000 });
+  assert.equal(run("prepare-app").status, 0);
+  assert.equal(run("plugin-setup", "antigravity").status, 0);
+  const plugin = join(dirname(box.config), "plugins", "agent-link");
+  const { command, args } = json(join(plugin, "mcp_config.json")).mcpServers.panel;
+  const stop = json(join(plugin, "hooks.json"))["agent-link"].Stop[0].command;
+  const work = join(box.home, "Shared project");
+  const transcript = join(work, "transcript.jsonl");
+  mkdirSync(work);
+  writeFileSync(transcript, [
+    { step_index: 0, type: "USER_INPUT", status: "DONE", content: "Shared question" },
+    { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Private reply" },
+  ].map((row) => JSON.stringify(row) + "\n").join(""));
+
+  const child = spawn(command, args, { env: box.env, stdio: ["pipe", "pipe", "inherit"] });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let id = 0;
+  async function request(method, params) {
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) + "\n");
+    const response = JSON.parse((await lines.next()).value);
+    assert.equal(response.id, id);
+    return response;
+  }
+  try {
+    assert.equal(run("watch", work).status, 0);
+    assert.equal(shell(stop, work, JSON.stringify({ conversationId: "panel-fixture", cwd: work,
+      transcriptPath: transcript, terminationReason: "NO_TOOL_CALL" }), box.env).status, 0);
+    let status;
+    for (let i = 0; i < 20; i++) {
+      status = JSON.parse(run("status", work).stdout);
+      if (status.threads.length) break;
+      await delay(100);
+    }
+    assert.equal(status.threads.length, 1);
+    await request("initialize", { capabilities: { extensions: { "com.google.antigravity/ui": {} } } });
+    const listed = await request("tools/list");
+    assert.deepEqual(listed.result.tools.find((tool) => tool.name === "agent_link_sessions")._meta.ui.visibility, ["app"]);
+    const { result } = await request("resources/read", { uri: "ui://agent-link/panel.html" });
+    const key = /key: "([a-f\d-]{36})"/.exec(result.contents[0].text)?.[1];
+    assert.ok(key);
+    const call = (arguments_) => request("tools/call", { name: "agent_link_sessions", arguments: arguments_ });
+    assert.equal((await call({ key: "wrong", workspace: work })).error.code, -32602);
+    const decode = ({ result }) => JSON.parse(result.content[0].text);
+    assert.deepEqual(decode(await call({ key })), { workspaces: [work] });
+    assert.deepEqual(decode(await call({ key, workspace: work })), {
+      threads: [{ id: status.threads[0].thread_id, title: "Shared question", status: "SYNCED" }],
+    });
+    assert.equal((await call({ key, workspace: box.home })).result.isError, true);
+    assert.equal(run("unwatch", work).status, 0);
+    assert.equal((await call({ key, workspace: work })).result.isError, true);
+  } finally {
+    child.stdin.end();
+    child.kill();
+    run("daemon", "stop");
+  }
+});
+
+test("desktop registration migrates only the legacy Antigravity Hook and keeps it disabled", { skip: process.platform !== "win32" }, (t) => {
+  const box = sandbox(t);
+  assert.equal(box.install("--codex-hook").status, 0);
+  const codex = read(box.codexHooks);
+  const pi = read(box.pi);
+  const config = json(box.config);
+  config["agent-link"].enabled = false;
+  config["user-hook"] = { enabled: true };
+  writeFileSync(box.config, JSON.stringify(config));
+  const registration = spawnSync(process.execPath, [cli, "plugin-setup", "antigravity"],
+    { env: box.env, encoding: "utf8", timeout: 15_000 });
+  assert.equal(registration.status, 0, registration.stderr);
+  assert.deepEqual(json(box.config), { "user-hook": { enabled: true } });
+  assert.equal(json(join(dirname(box.config), "config.json")).plugins["agent-link"].enabled, false);
+  assert.deepEqual(json(join(box.dir, "agy-hooks.before-plugin-mode.json")), config);
+  assert.equal(read(box.codexHooks), codex);
+  assert.equal(read(box.pi), pi);
+  assert.equal(box.install("--codex-hook").status, 0);
+  assert.deepEqual(json(box.config), { "user-hook": { enabled: true } });
+});
+
+test("desktop installation preserves an unrelated shortcut", { skip: process.platform !== "win32" }, (t) => {
+  const box = sandbox(t);
+  const link = join(box.env.AGENT_LINK_DESKTOP_DIR, "Agent Link.lnk");
+  mkdirSync(dirname(link), { recursive: true });
+  const made = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+    `$s=New-Object -ComObject WScript.Shell; $l=$s.CreateShortcut($env:TEST_SHORTCUT);
+    $l.TargetPath=$env:ComSpec; $l.Save()`],
+    { env: { ...box.env, TEST_SHORTCUT: link }, encoding: "utf8", timeout: 5000 });
+  assert.equal(made.status, 0, made.stderr);
+  const bytes = readFileSync(link);
+  const failed = box.install();
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /Refusing to overwrite a different shortcut/);
+  assert.deepEqual(readFileSync(link), bytes);
+});
+
 test("install refuses invalid config or unmanaged collisions before changing files", (t) => {
   const box = sandbox(t);
   mkdirSync(dirname(box.config), { recursive: true });
@@ -87,6 +331,49 @@ test("install refuses invalid config or unmanaged collisions before changing fil
   assert.match(box.install().stderr, /unmanaged file/);
   assert.equal(read(box.pi), "export default () => {};");
   assert.equal(read(box.config), "{}");
+  assert.equal(existsSync(box.dir), false);
+});
+
+test("opt-in Codex install preserves existing hooks and does not duplicate the handler", (t) => {
+  const box = sandbox(t);
+  const old = { hooks: {
+    UserPromptSubmit: [{ hooks: [{ type: "command", command: "user command" }] }],
+    Stop: [{ hooks: [{ type: "command", command: "stop command" }] }],
+  } };
+  const previous = JSON.stringify(old) + "\n";
+  mkdirSync(dirname(box.codexHooks), { recursive: true });
+  writeFileSync(box.codexHooks, previous);
+  assert.equal(box.install().status, 0);
+  assert.equal(read(box.codexHooks), previous);
+  assert.equal(existsSync(join(dirname(box.codexHooks), "config.toml")), false);
+
+  const installed = box.install("--codex-hook");
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.equal(JSON.parse(installed.stdout).codex_hooks, box.codexHooks);
+  assert.equal(read(join(box.dir, "codex-hooks.before-agent-link.json")), previous);
+  const updated = json(box.codexHooks);
+  assert.deepEqual(updated.hooks, { ...old.hooks, UserPromptSubmit: [...old.hooks.UserPromptSubmit, { hooks: [{
+    type: "command", command: `node "${join(box.dir, "launcher.cjs")}" hook CodexPrompt`,
+    timeout: 5, additionalContextLimit: 5000,
+  }] }] });
+  const config = join(dirname(box.codexHooks), "config.toml");
+  assert.equal(existsSync(config), false);
+  const custom = JSON.stringify(updated) + "\n";
+  writeFileSync(box.codexHooks, custom);
+  assert.equal(box.install("--codex-hook").status, 0);
+  assert.equal(read(box.codexHooks), custom);
+  assert.equal(read(join(box.dir, "codex-hooks.before-agent-link.json")), previous);
+});
+
+test("Codex install rejects malformed hook groups before writing any install files", (t) => {
+  const box = sandbox(t);
+  const invalid = '{"hooks":{"UserPromptSubmit":[{"hooks":false}]}}';
+  mkdirSync(dirname(box.codexHooks), { recursive: true });
+  writeFileSync(box.codexHooks, invalid);
+  const result = box.install("--codex-hook");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Invalid Codex UserPromptSubmit groups/);
+  assert.equal(read(box.codexHooks), invalid);
   assert.equal(existsSync(box.dir), false);
 });
 

@@ -66,6 +66,16 @@ export function openStateDb(dataDir = join(homedir(), ".agent-link")): DatabaseS
         invocation_step INTEGER NOT NULL DEFAULT -1
       );
 
+      CREATE TABLE IF NOT EXISTS agy_deliveries (
+        conversation_id TEXT PRIMARY KEY,
+        user_step INTEGER NOT NULL,
+        marker TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        through_turn_id TEXT,
+        source_thread_id TEXT,
+        target_conversation_id TEXT
+      ) WITHOUT ROWID;
+
       CREATE TABLE IF NOT EXISTS codex_deliveries (
         native_session_id TEXT NOT NULL,
         native_turn_id TEXT NOT NULL,
@@ -123,6 +133,9 @@ export function openStateDb(dataDir = join(homedir(), ".agent-link")): DatabaseS
           OR EXISTS (SELECT 1 FROM native_writes n WHERE n.native_path = b.native_path AND n.turn_id = b.last_written_turn_id AND n.status = 'done')
           OR (b.last_seen_turn_id IS NULL AND b.mirror_pending = 0) THEN b.last_written_turn_id ELSE NULL END,
         last_seen_turn_id = COALESCE(b.last_seen_turn_id, b.last_written_turn_id)`);
+    }
+    if (!db.prepare("PRAGMA table_info(agy_sessions)").all().some((column) => column.name === "desktop_file_key")) {
+      db.exec("ALTER TABLE agy_sessions ADD COLUMN desktop_file_key TEXT");
     }
     db.exec(`CREATE INDEX IF NOT EXISTS native_writes_path_turn ON native_writes(native_path, turn_id);
       CREATE INDEX IF NOT EXISTS turns_thread_parent ON turns(thread_id, parent_turn_id);

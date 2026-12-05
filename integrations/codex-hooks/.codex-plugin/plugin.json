@@ -1,0 +1,9 @@
+{
+  "name": "agent-link",
+  "version": "0.1.0",
+  "description": "Continue shared local conversations between Codex, Pi and Antigravity.",
+  "interface": {
+    "displayName": "Agent Link",
+    "shortDescription": "Sync local agent conversations"
+  }
+}

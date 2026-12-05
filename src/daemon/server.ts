@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, linkSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,6 +11,7 @@ import type { FileAdapter } from "../core/engine.js";
 import { normalizeWorkspace } from "../core/workspace.js";
 import { agyBridge } from "./agy-bridge.js";
 import { endpoint } from "./lifecycle.js";
+import { pluginEnabled, pluginModeFile } from "./plugin-settings.js";
 import { NATIVE_QUIET_MS, watchNativeSessions } from "./watcher.js";
 
 export class AlreadyRunning extends Error {}
@@ -37,9 +38,10 @@ export async function serve(dir: string, adapters?: Partial<Record<Agent, FileAd
       catch { console.error(message); }
     };
     const db = openStateDb(dir);
-    const native = adapters === undefined ? watchNativeSessions(db, log) : undefined;
-    const agy = agyBridge(db, dir, log);
-    const engine = new Engine(db, dir, adapters ?? native!.adapters, Date.now, log, native?.scan, native?.project, agy.drain);
+    const enabled = (agent: Agent) => pluginEnabled(dir, agent);
+    const native = adapters === undefined ? watchNativeSessions(db, log, enabled) : undefined;
+    const agy = agyBridge(db, dir, log, () => enabled("antigravity"));
+    const engine = new Engine(db, dir, adapters ?? native!.adapters, Date.now, log, native?.scan, native?.project, agy.drain, enabled);
     const shouldPoll = !!native || Object.keys(adapters ?? {}).length > 0;
     let closing = false;
     const shutdown = () => {
@@ -76,18 +78,20 @@ export async function serve(dir: string, adapters?: Partial<Record<Agent, FileAd
         const input = JSON.parse(arg);
         if (input?.closed !== true || typeof input.threadId !== "string" || !/^th_[a-z0-9_-]+$/i.test(input.threadId) ||
             (input.agent !== "pi" && input.agent !== "codex")) throw new Error("Invalid offline sync request");
-        return engine.serial(() => native.syncOffline(engine, input.threadId, input.agent, () => closing || cancelled()));
+        const agent = input.agent as "pi" | "codex";
+        if (!enabled(agent)) throw new Error("Agent Link plugin is disabled");
+        return native.syncOffline(engine, input.threadId, agent, () => closing || cancelled() || !enabled(agent));
       }
       if (arg && (command === "agy-SessionStart" || command === "agy-PreInvocation")) {
         const event = command === "agy-SessionStart" ? "SessionStart" : "PreInvocation";
         return engine.serial(() => agy.dispatch(engine, event, arg));
       }
-      if (command === "codex-pull" && native && arg) return engine.serial(() => native.codexHistory(engine, arg));
-      if (command === "pi-sync" && native && arg) return engine.serial(() => native.piSync(engine, arg, () => closing || cancelled()));
-      if ((command === "pi-preview" || command === "pi-pull") && native && arg) {
-        return engine.serial(() => native.piHistory(engine, arg, command === "pi-pull"));
-      }
-      return engine.serial(() => {
+      if (command === "codex-pull" && native && arg) return enabled("codex") ? native.codexHistory(engine, arg) : null;
+      if (command === "pi-sync" && native && arg) return enabled("pi")
+        ? native.piSync(engine, arg, () => closing || cancelled() || !enabled("pi")) : null;
+      if (command === "pi-preview" && native && arg) return enabled("pi") ? native.piHistory(engine, arg, false) : null;
+      if (command === "pi-pull" && native && arg) return engine.serial(() => enabled("pi") ? native.piHistory(engine, arg, true) : null);
+      const control = () => {
         if (command === "watch" || command === "unwatch") {
           const key = arg && normalizeWorkspace(arg);
           if (!key || !arg) throw new Error("An absolute workspace path is required");
@@ -105,23 +109,32 @@ export async function serve(dir: string, adapters?: Partial<Record<Agent, FileAd
         if (command === "status") {
           const key = arg === undefined ? null : normalizeWorkspace(arg);
           if (arg !== undefined && !key) throw new Error("Invalid workspace path");
-          const threads = db.prepare(`SELECT t.thread_id, t.title, t.workspace_key, t.status, t.head_turn_id, t.lca_turn_id
+          const threads = db.prepare(`SELECT t.thread_id, t.title, t.workspace_key, t.status, t.head_turn_id, t.lca_turn_id,
+            EXISTS (SELECT 1 FROM agy_deliveries d WHERE d.thread_id = t.thread_id) AS antigravity_delivery_pending
             FROM threads t JOIN workspaces w ON w.workspace_key = t.workspace_key AND w.enabled = 1
             WHERE t.title <> '' AND (? IS NULL OR t.workspace_key = ?) ORDER BY t.updated_at DESC`).all(key, key);
           return {
+            plugin_mode: existsSync(pluginModeFile(dir)),
+            agents: { pi: enabled("pi"), codex: enabled("codex"), antigravity: enabled("antigravity") },
             workspaces: workspaces().filter((row) => key === null || row.workspace_key === key),
             threads: threads.map((thread) => ({ ...thread, short_id: String(thread.thread_id).slice(-8),
               marker: thread.status === "DIVERGED" ? "[fork]" : thread.status === "CIRCUIT_OPEN" ? "[circuit]" : undefined,
               bindings: db.prepare(`SELECT agent, native_session_id, branch_head_turn_id, mirror_pending, native_notice,
                 last_written_turn_id, last_seen_turn_id, last_timeline_turn_id, projection_pending FROM bindings WHERE thread_id = ?`)
-                .all(thread.thread_id!) })),
+                .all(thread.thread_id!).map((b) => b.agent === "antigravity"
+                  ? { ...b, ...agy.backfillStatus(String(b.native_session_id)), context_delivery: thread.antigravity_delivery_pending
+                    ? "pending" : b.last_seen_turn_id === thread.head_turn_id ? "caught_up" : "behind" }
+                  : b.agent === "codex" && thread.status === "SYNCED" && native &&
+                  (b.projection_pending || b.last_timeline_turn_id !== thread.head_turn_id)
+                  ? { ...b, ...native.backfillStatus(String(thread.thread_id)) } : b) })),
             notice: process.platform === "win32"
-              ? "Pi 输入 /sync 更新当前会话；Codex 会话若仍持锁，请彻底退出客户端，等自动回写或运行 sync-offline <thread_id> codex --closed。"
+              ? "SYNCED 表示分支已统一。Codex 持锁时由受信任的 Hook 在下次发言时带入上下文；释放文件后自动补写。last_timeline_turn_id 追上 head_turn_id 才表示原生问答已补齐。"
               : "无法确认独占时，Agent Link 不追加已有原生文件。",
           };
         }
         throw new Error("Unknown daemon command");
-      });
+      };
+      return command === "status" ? control() : engine.serial(control);
     };
     const server = createServer((socket) => {
       let input = "";
@@ -151,10 +164,19 @@ export async function serve(dir: string, adapters?: Partial<Record<Agent, FileAd
       });
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let backfill: Promise<void> | undefined;
+    let agyBackfill: Promise<void> | undefined;
     const tick = async () => {
       try {
         await engine.sync();
-        if (native) await engine.serial(() => native.syncCodexBacklog(engine, () => closing));
+        if (native && !closing && !backfill && enabled("codex")) {
+          backfill = native.syncCodexBacklog(engine, () => closing || !enabled("codex")).catch((error) => log(String(error)))
+            .finally(() => { backfill = undefined; });
+        }
+        if (native && !closing && !agyBackfill && enabled("antigravity")) {
+          agyBackfill = agy.backfill(engine, () => closing || !enabled("antigravity")).catch((error) => log(String(error)))
+            .finally(() => { agyBackfill = undefined; });
+        }
       } catch (error) { log(String(error)); }
       if (!closing && shouldPoll) timer = setTimeout(tick, NATIVE_QUIET_MS);
     };
@@ -180,6 +202,7 @@ export async function serve(dir: string, adapters?: Partial<Record<Agent, FileAd
       process.off("SIGINT", shutdown);
       process.off("SIGTERM", shutdown);
       if (server.listening) await new Promise<void>((done) => server.close(() => done()));
+      await Promise.all([backfill, agyBackfill]);
       await engine.serial(() => db.close());
       rmSync(pidPath, { force: true });
     }

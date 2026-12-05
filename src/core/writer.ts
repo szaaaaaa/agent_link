@@ -92,11 +92,15 @@ export async function recoverNativeWrite(db: DatabaseSync, binding: Binding): Pr
 }
 
 async function backup(dataDir: string, file: FileHandle, path: string, offset: number): Promise<void> {
-  const dir = join(dataDir, "backups");
-  await mkdir(dir, { recursive: true, mode: 0o700 });
   const tail = Buffer.allocUnsafe(Math.min(offset, TAIL_SIZE));
   await readExact(file, tail, offset - tail.length);
-  const header = Buffer.from(JSON.stringify({ path, offset, tailOffset: offset - tail.length }) + "\n");
+  await saveNativeBackup(dataDir, { path, offset, tailOffset: offset - tail.length }, tail);
+}
+
+export async function saveNativeBackup(dataDir: string, details: Record<string, unknown>, tail: Buffer): Promise<void> {
+  const dir = join(dataDir, "backups");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const header = Buffer.from(JSON.stringify(details) + "\n");
   const entries = (await readdir(dir)).filter((name) => /^\d+-[a-f0-9-]+\.bak$/.test(name)).sort();
   let total = header.length + tail.length;
   const sizes: number[] = [];

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { codexHeader, codexReader, createCodexSession, encodeCodexTurn, registerCodexSession } from "../dist/adapters/codex-adapter.js";
+import { codexHeader, codexReader, createCodexSession, encodeCodexTurn, matchesPaginatedCodexMirror,
+  registerCodexSession } from "../dist/adapters/codex-adapter.js";
 import { createPiSession, encodePiTurn, piHeader, piParent, piReader, piSessionDir } from "../dist/adapters/pi-adapter.js";
+import { normalizeWorkspace } from "../dist/core/workspace.js";
 
 const fixture = (agent) => readFileSync(new URL(`./fixtures/${agent}-native.jsonl`, import.meta.url), "utf8").trimEnd().split("\n");
 const shared = { turn_id: "tu_01", user_text: "Mirrored question?", assistant_text: "Mirrored answer.",
@@ -94,6 +96,24 @@ test("Codex paginated projection emits a complete ordinal sequence without echo"
   assert.equal(new Set(items.map(({ item }) => item.id)).size, 2);
   assert.deepEqual(lines.map(codexReader(() => null)).filter(Boolean), []);
   assert.throws(() => encodeCodexTurn(shared, { ...session, ordinal: undefined }), /valid ordinal/);
+});
+
+test("a rewritten Codex mirror must contain only the complete, identical projected turns", async (t) => {
+  const cwd = sandbox(t);
+  const session = { cwd, model: "gpt-5", id: "thread-1", ordinal: 0, historyMode: "paginated" };
+  const path = join(cwd, "migrated.jsonl");
+  const header = JSON.stringify({ ordinal: 0, type: "session_meta", payload: { id: session.id, cwd, history_mode: "paginated" } }) + "\n";
+  const settings = JSON.stringify({ ordinal: 8, type: "event_msg", payload: { type: "thread_settings_applied", thread_id: session.id } }) + "\n";
+  const turn = { ...shared, origin_agent: "pi" };
+  const records = encodeCodexTurn(turn, session);
+  async function matches(text) {
+    writeFileSync(path, text);
+    return matchesPaginatedCodexMirror(path, statSync(path), session.id, normalizeWorkspace(cwd), [turn.turn_id], async () => turn);
+  }
+  assert.equal(await matches(header + records + settings), true);
+  assert.equal(await matches(header + records.replace("Mirrored answer.", "Changed answer.") + settings), false);
+  assert.equal(await matches(header + records + settings.trimEnd()), false);
+  assert.equal(await matches(header + records + settings + encodeCodexTurn(turn, { ...session, ordinal: 8 })), false);
 });
 
 test("Codex acknowledges a matching native developer delivery, never a marker in user text", () => {

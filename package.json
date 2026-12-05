@@ -9,13 +9,33 @@
   "bin": {
     "agent-link": "./dist/cli.js"
   },
-  "files": ["dist", "integrations/pi-extension", "integrations/agy-hooks", "integrations/codex-hooks", "integrations/windows-settings", "scripts/probe-agy.mjs"],
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./integrations/pi-extension/index.ts"
+    ]
+  },
+  "files": [
+    ".agents/plugins/marketplace.json",
+    "dist",
+    "integrations/pi-extension",
+    "integrations/agy-hooks",
+    "integrations/codex-hooks",
+    "integrations/windows-settings",
+    "scripts/probe-agy.mjs"
+  ],
   "scripts": {
     "build": "tsc",
+    "package:windows": "npm run build && node scripts/package-windows.mjs",
     "test": "npm run build && node --test"
   },
   "devDependencies": {
     "@types/node": "22.19.19",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "smol-toml": "1.9.1"
   }
 }

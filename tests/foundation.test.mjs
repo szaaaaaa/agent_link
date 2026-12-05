@@ -55,7 +55,7 @@ test("SQLite initializes state tables and preserves state on reopen", (t) => {
     assert.equal(db.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
     assert.equal(db.prepare("PRAGMA busy_timeout").get().timeout, 5000);
     const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
-    assert.deepEqual(tables.map((row) => row.name), ["agy_sessions", "bindings", "codex_deliveries", "native_writes", "pi_entries", "threads", "turns", "workspaces"]);
+    assert.deepEqual(tables.map((row) => row.name), ["agy_deliveries", "agy_sessions", "bindings", "codex_deliveries", "native_writes", "pi_entries", "threads", "turns", "workspaces"]);
     db.prepare("INSERT INTO workspaces (workspace_key, raw_path, created_at) VALUES (?, ?, ?)").run(dir, dir, 1);
     const insert = db.prepare(
       "INSERT INTO bindings (thread_id, agent, native_session_id, updated_at) VALUES (?, ?, ?, ?)",

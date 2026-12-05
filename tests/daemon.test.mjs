@@ -356,6 +356,59 @@ test("publishes the first mirror once; Pi injection is acknowledged only after P
   assert.equal((await process.done).code, 0);
 });
 
+test("Pi preview and the current Codex prompt do not queue behind a background write", async (t) => {
+  const box = sandbox(t);
+  const workspace = join(box.dir, "work");
+  mkdirSync(workspace);
+  const pi = nativeRows("pi");
+  pi[0].cwd = workspace;
+  const path = join(box.piRoot, "pi.jsonl");
+  writeRows(path, pi);
+  // Hold the real writer queue across an await, as a slow scan or Codex projection would.
+  const hold = join(box.dir, "hold");
+  const entered = hold + ".entered";
+  box.spawn("--input-type=module", "-e", `
+    import { Engine } from ${JSON.stringify(new URL("../dist/core/engine.js", import.meta.url).href)};
+    import { serve } from ${JSON.stringify(new URL("../dist/daemon/server.js", import.meta.url).href)};
+    import { existsSync, writeFileSync } from 'node:fs';
+    import { setTimeout as delay } from 'node:timers/promises';
+    const sync = Engine.prototype.sync;
+    Engine.prototype.sync = function () {
+      return existsSync(${JSON.stringify(hold)}) ? this.serial(async () => {
+        writeFileSync(${JSON.stringify(entered)}, '');
+        while (existsSync(${JSON.stringify(hold)})) await delay(15);
+      }) : sync.call(this);
+    };
+    await serve(process.env.AGENT_LINK_HOME);
+  `);
+  await running(box.dir);
+  await box.cli("watch", workspace);
+  const codex = await until(() => state(box.dir, "SELECT * FROM bindings WHERE agent='codex' AND mirror_pending=0")[0], "mirror");
+  const user = { ...pi.at(-2), id: "new-user", parentId: pi.at(-1).id };
+  const answer = { ...pi.at(-1), id: "new-answer", parentId: user.id };
+  appendFileSync(path, [user, answer].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const head = await until(() => state(box.dir, "SELECT turn_id FROM turns WHERE parent_turn_id IS NOT NULL")[0], "Pi continuation");
+  writeFileSync(hold, "");
+  try {
+    await until(() => { try { readFileSync(entered); return true; } catch { return false; } }, "held queue");
+    const event = (type, fields) => JSON.stringify({ type: "event_msg", payload: { type, ...fields } }) + "\n";
+    appendFileSync(codex.native_path, event("task_started", { turn_id: "online" }));
+    const hook = (turn) => request(box.dir, "codex-pull", JSON.stringify({ session: codex.native_session_id, turn,
+      cwd: workspace, path: codex.native_path, deadline: Date.now() + 2000 }), 2400);
+    const preview = await request(box.dir, "pi-preview", JSON.stringify({ path, cwd: workspace, leaf: answer.id }), 350);
+    assert.equal(preview.turnId, head.turn_id);
+    assert.match(await hook("online"), /agent-link-delivery:/);
+    assert.equal(state(box.dir, "SELECT last_seen_turn_id FROM bindings WHERE agent='codex'")[0].last_seen_turn_id, codex.last_seen_turn_id);
+    // A real, unacknowledged competing turn in the suffix must still be ingested before another delivery.
+    appendFileSync(codex.native_path, event("user_message", { message: "Competing" }) +
+      event("task_complete", { turn_id: "online", last_agent_message: "Local" }) + event("task_started", { turn_id: "next" }));
+    const next = hook("next");
+    rmSync(hold);
+    assert.equal(await next, null);
+    assert.equal(state(box.dir, "SELECT status FROM threads")[0].status, "DIVERGED");
+  } finally { rmSync(hold, { force: true }); }
+});
+
 test("Windows offline sync refuses competing writers and appends existing Pi and Codex sessions without echo", {
   skip: process.platform !== "win32",
 }, async (t) => {
@@ -407,7 +460,7 @@ test("Windows offline sync refuses competing writers and appends existing Pi and
   const tail = JSON.parse(synced.trimEnd().split("\n").at(-1));
   assert.equal(tail.ordinal, lastOrdinal + newTurn.length + 7);
   assert.match(tail.payload.last_agent_message, /Sample reply/);
-  assert.equal((await sync("codex")).appended_turns, 0);
+  assert.deepEqual((await Promise.all([sync("codex"), sync("codex")])).map((reply) => reply.appended_turns), [0, 0]);
   assert.equal(readFileSync(codex.native_path, "utf8"), synced);
   assert.equal(state(box.dir, "SELECT count(*) AS n FROM turns")[0].n, 3);
   assert.equal(state(box.dir, "SELECT count(*) AS n FROM native_writes WHERE status = 'done'")[0].n, 2);

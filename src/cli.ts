@@ -14,7 +14,7 @@ if (major < 22 || (major === 22 && minor < 13)) {
     console.log(metadata.version);
   } else if (!command || command === "--help") {
     console.log(`Usage: agent-link [--help | --version]
-  install [--autostart]
+  install [--autostart] [--app-only | --codex-hook]
   settings  (Windows graphical sharing settings)
   watch <workspace> | unwatch <workspace>
   status [workspace] | resume <thread_id>
@@ -32,7 +32,7 @@ if (major < 22 || (major === 22 && minor < 13)) {
       const dir = dataDir();
       const start = () => ensureDaemon(dir, fileURLToPath(import.meta.url));
       let output: unknown;
-      if (rest.length && !["sync-offline", "select", "merge"].includes(command)) throw new Error("Too many arguments");
+      if (rest.length && !["install", "plugin-setup", "sync-offline", "select", "merge"].includes(command)) throw new Error("Too many arguments");
       if (command === "select" || command === "merge") {
         const selecting = command === "select";
         if (selecting ? rest.length !== 1 : rest.length !== 4 || rest[0] !== "--into" || rest[2] !== "-m") {
@@ -49,18 +49,43 @@ if (major < 22 || (major === 22 && minor < 13)) {
         if (process.platform !== "win32") throw new Error("Verified offline file leases are currently supported only on Windows");
         await start();
         output = await request(dir, "sync-offline", JSON.stringify({ threadId: arg, agent: rest[0], closed: true }), 60_000);
-      } else if (command === "install" && (arg === undefined || arg === "--autostart")) {
+      } else if (command === "install") {
+        const flags = process.argv.slice(3);
+        const appOnly = flags.includes("--app-only");
+        if (new Set(flags).size !== flags.length || flags.some((flag) => !["--autostart", "--app-only", "--codex-hook"].includes(flag)) ||
+            (appOnly && flags.includes("--codex-hook"))) {
+          throw new Error("Usage: agent-link install [--autostart] [--app-only | --codex-hook]");
+        }
         const { install } = await import("./install.js");
-        output = await install(dir, fileURLToPath(import.meta.url), arg === "--autostart");
+        output = await install(dir, fileURLToPath(import.meta.url), flags.includes("--autostart"), flags.includes("--codex-hook"), appOnly);
+      } else if (command === "prepare-app" && arg === undefined) {
+        const { setTimeout: delay } = await import("node:timers/promises");
+        try {
+          await request(dir, "daemon-stop", undefined, 1500);
+          for (let i = 0; i < 20; i++) {
+            await delay(100);
+            await request(dir, "daemon-status", undefined, 500);
+          }
+          throw new Error("后台服务仍在关闭，请稍后重试。");
+        } catch (error) { if (!(error instanceof DaemonUnavailable)) throw error; }
+        const { prepareApp } = await import("./install.js");
+        output = await prepareApp(dir, fileURLToPath(import.meta.url));
+      } else if (command === "plugin-setup" &&
+          (arg === "codex" && rest.length <= 1 || arg === "antigravity" && rest.length === 0)) {
+        const { installClientPlugin } = await import("./install.js");
+        output = await installClientPlugin(dir, fileURLToPath(import.meta.url), arg, rest[0]);
       } else if (command === "settings" && arg === undefined) {
         const { openSettings } = await import("./install.js");
-        await openSettings(dir, fileURLToPath(import.meta.url));
+        openSettings(dir, fileURLToPath(import.meta.url));
       } else if (command === "hook" && arg === "CodexPrompt") {
+        const { pluginEnabled } = await import("./daemon/plugin-settings.js");
         const { runCodexPromptHook } = await import("./codex-hook.js");
-        output = await runCodexPromptHook(dir, fileURLToPath(import.meta.url));
+        output = pluginEnabled(dir, "codex") ? await runCodexPromptHook(dir, fileURLToPath(import.meta.url)) : {};
       } else if (command === "hook" && (arg === "SessionStart" || arg === "PreInvocation" || arg === "Stop")) {
+        const { pluginEnabled } = await import("./daemon/plugin-settings.js");
         const { runAgyHook } = await import("./agy-hook.js");
-        output = await runAgyHook(arg, dir, fileURLToPath(import.meta.url));
+        output = pluginEnabled(dir, "antigravity") ? await runAgyHook(arg, dir, fileURLToPath(import.meta.url))
+          : arg === "Stop" ? { decision: "stop" } : {};
       } else if (command === "daemon" && arg === "run") {
         const { serve } = await import("./daemon/server.js");
         await serve(dir);

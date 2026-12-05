@@ -1,0 +1,25 @@
+{
+  "agent-link": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agent-link hook SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-link hook PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agent-link hook Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -4,14 +4,15 @@ import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { codexDefaults, codexHeader, codexReader, encodeCodexTurn, refreshCodexIndex } from "../adapters/codex-adapter.js";
+import { codexDefaults, codexHeader, codexReader, encodeCodexTurn, matchesPaginatedCodexMirror,
+  refreshCodexIndex } from "../adapters/codex-adapter.js";
 import { encodePiTurn, piHeader, piParent, piReader } from "../adapters/pi-adapter.js";
 import { projectCodexSession, resolveCodexCli } from "../adapters/codex-projector.js";
 import { sourceTurnKey, syncId } from "../core/engine.js";
 import type { Binding, Engine, FileAdapter } from "../core/engine.js";
 import { readJsonlLines, readJsonlTail, sameSnapshot } from "../core/jsonl.js";
 import { describeGitDrift, readGitState } from "../core/git-state.js";
-import { withWindowsAppend } from "../core/windows-append.js";
+import { withWindowsAppend, WriterBusy } from "../core/windows-append.js";
 import { renderInjection } from "../core/sanitizer.js";
 import { mirrorPublisher } from "./mirrors.js";
 import { resolveWorkspace } from "../core/workspace.js";
@@ -19,6 +20,7 @@ import { transaction, verifyWrite } from "../core/writer.js";
 
 export const NATIVE_QUIET_MS = 500;
 const MAX_HEADER = 2 * 1024 * 1024 + 1;
+type OfflineBinding = Binding & { workspace_key: string; raw_path: string; native_notice: string | null };
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
@@ -44,7 +46,8 @@ async function header<T>(path: string, info: Stats, parse: (line: string) => T |
   } finally { await file.close(); }
 }
 
-export function watchNativeSessions(db: DatabaseSync, warn: (message: string) => void) {
+export function watchNativeSessions(db: DatabaseSync, warn: (message: string) => void,
+  agentEnabled: (agent: "pi" | "codex") => boolean = () => true) {
   const piHome = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
   const piSessionOverride = process.env.PI_CODING_AGENT_SESSION_DIR;
   const piRoot = resolve(piSessionOverride || join(piHome, "sessions"));
@@ -92,12 +95,12 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
         (input.leaf !== null && (typeof input.leaf !== "string" || input.leaf.length > 256))) throw new Error("Invalid Pi session request");
     const path = await realpath(input.path).catch(() => null);
     if (!path) return null;
+    const info = await lstat(path);
     const row = piContext.get(path);
     if (typeof row?.workspace_key !== "string" || typeof row.raw_path !== "string" ||
         !resolveWorkspace([input.cwd], new Set([row.workspace_key])) ||
         !resolveWorkspace([row.raw_path], new Set([row.workspace_key]))) return null;
     const binding = row as unknown as Binding;
-    const info = await lstat(path);
     if (!info.isFile() || `${info.dev}:${info.ino}` !== row.native_file_key) return null;
     if (row.status === "DIVERGED") return { count: 0, warning: "[fork] 跨端同步暂停，请先解决分叉。" };
     if (row.status !== "SYNCED" || info.size !== binding.last_byte_offset) return null;
@@ -117,14 +120,14 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
     if (unread.length && foreign.at(-1)?.turn_id !== result.turnId) return null;
     return { ...result, content: renderInjection(binding.thread_id, foreign, state) };
   }
-  const codexContext = db.prepare(`SELECT b.*, t.workspace_key, t.status, w.raw_path FROM bindings b
+  const codexContext = db.prepare(`SELECT b.*, t.workspace_key, t.status, t.head_turn_id, w.raw_path FROM bindings b
     JOIN threads t ON t.thread_id = b.thread_id JOIN workspaces w ON w.workspace_key = t.workspace_key AND w.enabled = 1
     WHERE b.agent = 'codex' AND b.native_session_id = ? AND b.mirror_pending = 0`);
   const delivery = db.prepare(`SELECT through_turn_id FROM codex_deliveries
     WHERE native_session_id = ? AND native_turn_id = ? AND marker = ?`);
   const send = db.prepare(`INSERT OR IGNORE INTO codex_deliveries
     (native_session_id, native_turn_id, marker, through_turn_id) VALUES (?, ?, ?, ?)`);
-  async function codexHistory(engine: Engine, arg: string) {
+  async function codexHistory(engine: Engine, arg: string, serialized = false): Promise<string | null> {
     const input = JSON.parse(arg);
     if (!input || typeof input.session !== "string" || !input.session || input.session.length > 256 ||
         typeof input.turn !== "string" || !input.turn || input.turn.length > 256 ||
@@ -141,11 +144,23 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
     if (!info.isFile() || `${info.dev}:${info.ino}` !== row.native_file_key) return null;
     const meta = await header(path, info, codexHeader);
     if (!meta || meta.id !== input.session || !resolveWorkspace([meta.cwd], new Set([row.workspace_key]))) return null;
-    // Codex writes task_started before calling the Hook. Ingest completed earlier turns, not the running one.
-    await engine.catchUpNative(row as unknown as Binding, info);
+    // A prompt commonly arrives with just task_started beyond the cursor. It need not wait for an
+    // unrelated scan or projection. Only the writer may recover writes or ingest earlier closed turns.
+    const offset = Number(row.last_byte_offset);
+    const catchUp = () => engine.serial(() => codexHistory(engine, arg, true));
+    if (serialized) await engine.catchUpNative(row as unknown as Binding, info);
+    else if (row.projection_pending || offset > info.size || info.size - offset > MAX_HEADER ||
+        db.prepare("SELECT 1 FROM native_writes WHERE native_path = ? AND status = 'pending'").get(path)) return catchUp();
+    else if (offset < info.size) {
+      const read = codexReader(() => null);
+      for await (const line of readJsonlLines(path, offset, info)) {
+        if (line.text === null || read(line.text)) return catchUp();
+      }
+    }
     if (!sameSnapshot(info, await lstat(path))) return null;
     const current = codexContext.get(input.session);
-    if (current?.status !== "SYNCED" || input.deadline <= Date.now()) return null;
+    if (current?.status !== "SYNCED" || current.workspace_key !== row.workspace_key || current.native_path !== path ||
+        current.native_file_key !== row.native_file_key || input.deadline <= Date.now()) return null;
     const binding = current as unknown as Binding;
     if (nativeTurn.get(sourceTurnKey(binding, input.turn), binding.thread_id)) return null;
     const unread = engine.deliveryUnread(binding.thread_id, binding.last_seen_turn_id);
@@ -156,7 +171,13 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
     const { turns, state } = await engine.deliveryContext(binding.thread_id, unread, drift);
     const marker = randomBytes(16).toString("hex");
     const text = renderInjection(binding.thread_id, turns, state, `\n<!-- agent-link-delivery:${marker} -->`);
-    if (input.deadline <= Date.now() || !send.run(input.session, input.turn, marker, through).changes) return null;
+    // Rendering may yield to a select, unwatch, native append or another turn. Register only the
+    // still-current offer, synchronously with this last check; the offer is not an acknowledgement.
+    if (!sameSnapshot(info, await lstat(path))) return null;
+    const latest = codexContext.get(input.session);
+    if (latest?.status !== "SYNCED" || latest.head_turn_id !== through || latest.last_seen_turn_id !== binding.last_seen_turn_id ||
+        latest.thread_id !== binding.thread_id || latest.native_file_key !== row.native_file_key || latest.native_path !== path ||
+        input.deadline <= Date.now() || !send.run(input.session, input.turn, marker, through).changes) return null;
     return text;
   }
   const codexRunning = new Set<string>();
@@ -200,6 +221,7 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
     if (!enabled.size) return ready;
 
     for (const source of sources) {
+      if (!agentEnabled(source.agent)) continue;
       try {
         const root = await realpath(source.root);
         for await (const path of files(root, source.prefix)) {
@@ -240,17 +262,40 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
     }
     return ready;
   }
-  async function syncOffline(engine: Engine, threadId: string, agent: "pi" | "codex", cancelled: () => boolean,
-    expectedLeaf?: string | null) {
-    const row = db.prepare(`SELECT b.*, t.workspace_key, t.status, w.raw_path FROM bindings b
+  const offlineTarget = db.prepare(`SELECT b.*, t.workspace_key, t.status, w.raw_path FROM bindings b
       JOIN threads t ON t.thread_id = b.thread_id JOIN workspaces w ON w.workspace_key = t.workspace_key AND w.enabled = 1
-      WHERE b.thread_id = ? AND b.agent = ? AND b.native_path IS NOT NULL AND b.mirror_pending = 0`).get(threadId, agent);
+      WHERE b.thread_id = ? AND b.agent = ? AND b.native_path IS NOT NULL AND b.mirror_pending = 0`);
+  function published(threadId: string, agent: "pi" | "codex"): OfflineBinding {
+    const row = offlineTarget.get(threadId, agent);
     if (typeof row?.workspace_key !== "string" || typeof row.raw_path !== "string" || typeof row.native_path !== "string") {
       throw new Error("No published binding in an enabled workspace");
     }
     if (row.status !== "SYNCED") throw new Error("Thread is not SYNCED; no bytes were appended");
-    const workspace = row.workspace_key;
-    const path = row.native_path;
+    return row as unknown as OfflineBinding;
+  }
+
+  async function rebindCodexMirror(engine: Engine, binding: OfflineBinding, info: Stats, cancelled: () => boolean) {
+    const { thread_id: id, native_path: path, last_timeline_turn_id: baseline } = binding;
+    const backlog = baseline && engine.unread(id, baseline);
+    if (!backlog || !baseline || binding.last_written_turn_id !== baseline || binding.last_seen_turn_id !== baseline ||
+        binding.projection_pending || db.prepare("SELECT 1 FROM native_writes WHERE native_path = ?").get(path) ||
+        db.prepare("SELECT 1 FROM codex_deliveries WHERE native_session_id = ?").get(binding.native_session_id)) return false;
+    const chain = engine.unread(id, null)!;
+    const mirrored = chain.slice(0, chain.length - backlog.length);
+    if (!await matchesPaginatedCodexMirror(path, info, binding.native_session_id, binding.workspace_key,
+      mirrored, (turnId) => engine.readTurn(id, turnId)) || cancelled() || !sameSnapshot(info, await lstat(path))) return false;
+    const fileKey = `${info.dev}:${info.ino}`;
+    db.prepare("UPDATE bindings SET native_file_key = ?, last_byte_offset = ? WHERE thread_id = ? AND agent = 'codex'")
+      .run(fileKey, info.size, id);
+    binding.native_file_key = fileKey;
+    binding.last_byte_offset = info.size;
+    return true;
+  }
+  const fileJobs = new Map<string, Promise<unknown>>();
+  async function syncOffline(engine: Engine, threadId: string, agent: "pi" | "codex", cancelled: () => boolean,
+    expectedLeaf?: string | null, onBusy?: () => void) {
+    const initial = published(threadId, agent);
+    const path = initial.native_path;
     const source = sources.find((item) => item.agent === agent)!;
     const root = await realpath(source.root);
     const sub = relative(root, path);
@@ -258,11 +303,16 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
       throw new Error("Bound native path is no longer in the client session directory");
     }
     if (cancelled()) throw new Error("Offline request disconnected");
-    const binding = row as unknown as Binding;
-    let projector: string | undefined;
-    const written = await withWindowsAppend(path, async (append) => {
+    // Wait for permission outside the writer queue. Keep the very same handle through the commit.
+    const run = () => withWindowsAppend(path, (append, release) => engine.serial(async () => {
+      if (cancelled()) throw new Error("Offline request disconnected");
+      const binding = published(threadId, agent);
+      const workspace = binding.workspace_key;
+      if (binding.native_path !== path || binding.native_session_id !== initial.native_session_id || workspace !== initial.workspace_key ||
+          binding.native_file_key !== initial.native_file_key || await realpath(path) !== path) throw new Error("Native binding changed before append");
       const info = await lstat(path);
-      if (!info.isFile() || `${info.dev}:${info.ino}` !== row.native_file_key) throw new Error("Bound native file was replaced");
+      const replaced = `${info.dev}:${info.ino}` !== binding.native_file_key;
+      if (!info.isFile() || replaced && agent !== "codex") throw new Error("Bound native file was replaced");
       const meta = await header(path, info, agent === "codex" ? codexHeader : piHeader).catch((error) => {
         if (error instanceof SyntaxError) throw new Error("Native session header is not valid JSON");
         throw error;
@@ -273,7 +323,10 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
       if (agent === "codex" && historyMode !== undefined && historyMode !== "legacy" && historyMode !== "paginated") {
         throw new Error("Unknown Codex history mode; the backlog was kept");
       }
-      if (historyMode === "paginated") projector = await resolveCodexCli();
+      if (replaced && (historyMode !== "paginated" || !await rebindCodexMirror(engine, binding, info, cancelled))) {
+        throw new Error("Bound native file was replaced; could not verify the mirrored history");
+      }
+      const projector = historyMode === "paginated" ? await resolveCodexCli() : undefined;
       // Older Pi bindings with Hook-only delivery can have an unknown timeline baseline. Index existing
       // mirror entries before backfilling, so deterministic al_* IDs are never appended twice.
       if (agent === "pi" && !binding.last_timeline_turn_id && binding.last_written_turn_id) {
@@ -285,7 +338,7 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
           }
         }
       }
-      return engine.flushExisting(binding, append, async (current) => {
+      const written = await engine.flushExisting(binding, append, async (current) => {
         let tail;
         try { tail = JSON.parse(await readJsonlTail(path)); }
         catch (error) {
@@ -319,7 +372,21 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
           return text;
         };
       }, cancelled, historyMode === "paginated");
-    });
+      await release(); // app-server needs its own writer handle for paginated projection.
+      return finishOffline(engine, binding, written, projector, cancelled);
+    }), onBusy);
+    // A manual sync must not take this file's handle while an automatic sync is projecting it (or vice versa).
+    const start = () => {
+      if (cancelled()) throw new Error("Offline request disconnected or plugin disabled");
+      return run();
+    };
+    const job = (fileJobs.get(path) ?? Promise.resolve()).then(start, start);
+    fileJobs.set(path, job);
+    try { return await job; }
+    finally { if (fileJobs.get(path) === job) fileJobs.delete(path); }
+  }
+  async function finishOffline(engine: Engine, binding: OfflineBinding, written: number, projector: string | undefined, cancelled: () => boolean) {
+    const { thread_id: threadId, agent, native_path: path } = binding;
     if (projector && codexContext.get(binding.native_session_id)?.projection_pending === 1) {
       if (cancelled()) throw new Error("Offline request disconnected; projection is pending");
       const write = db.prepare(`SELECT * FROM native_writes WHERE native_path = ? AND status = 'done'
@@ -329,7 +396,7 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
         const file = await open(path, "r");
         try {
           const info = await file.stat();
-          if (`${info.dev}:${info.ino}` !== row.native_file_key) throw new Error("Codex file changed before projection");
+          if (`${info.dev}:${info.ino}` !== binding.native_file_key) throw new Error("Codex file changed before projection");
           await verifyWrite(file, path, write);
           for await (const line of readJsonlLines(file, write.start_offset, info, write.end_offset)) {
             if (!line.text) throw new Error("Missing Codex projection event");
@@ -338,9 +405,9 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
           }
         } finally { await file.close(); }
         if (!expected) throw new Error("Missing Codex projection turn ID");
-        await projectCodexSession(projector, codexHome, row.raw_path, binding.native_session_id, expected);
+        await projectCodexSession(projector, codexHome, binding.raw_path, binding.native_session_id, expected);
         const info = await lstat(path);
-        if (`${info.dev}:${info.ino}` !== row.native_file_key) throw new Error("Codex file changed during projection");
+        if (`${info.dev}:${info.ino}` !== binding.native_file_key) throw new Error("Codex file changed during projection");
         const current = codexContext.get(binding.native_session_id) as unknown as Binding;
         await engine.catchUpNative(current, info);
         if (current.last_byte_offset !== info.size || !sameSnapshot(info, await lstat(path))) {
@@ -359,7 +426,7 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
       db.prepare("UPDATE bindings SET last_timeline_turn_id = ? WHERE thread_id = ? AND agent = ?")
         .run(head.head_turn_id!, threadId, agent);
     }
-    let notice = row.native_notice as string | null;
+    let notice = binding.native_notice;
     if (agent === "codex") {
       const latest = db.prepare("SELECT MAX(created_at) AS at FROM native_writes WHERE native_path = ? AND status = 'done'").get(path)?.at;
       if (typeof latest === "number") {
@@ -378,25 +445,37 @@ export function watchNativeSessions(db: DatabaseSync, warn: (message: string) =>
         !resolveWorkspace([input.cwd], new Set([row.workspace_key]))) return null;
     return syncOffline(engine, row.thread_id, "pi", cancelled, input.leaf);
   }
-  const attempts = new Map<string, number>();
-  const codexBacklog = db.prepare(`SELECT b.*, t.head_turn_id FROM bindings b
+  type Attempt = { at: number; retryAt: number; locked?: boolean; error?: string };
+  const attempts = new Map<string, Attempt>();
+  function backfillStatus(id: string) {
+    const attempt = attempts.get(id);
+    return { backfill_state: process.platform !== "win32" || process.env.AGENT_LINK_CODEX_AUTO_SYNC === "0" ? "disabled"
+      : attempt?.error ? "error" : attempt?.locked ? "waiting_for_unlock" : "pending", backfill_error: attempt?.error };
+  }
+  const codexBacklog = db.prepare(`SELECT b.thread_id FROM bindings b
     JOIN threads t ON t.thread_id = b.thread_id JOIN workspaces w ON w.workspace_key = t.workspace_key AND w.enabled = 1
     WHERE b.agent = 'codex' AND b.mirror_pending = 0 AND t.status = 'SYNCED' AND
       (b.projection_pending = 1 OR b.last_timeline_turn_id IS NOT t.head_turn_id)`);
   async function syncCodexBacklog(engine: Engine, cancelled: () => boolean) {
     if (process.platform !== "win32" || process.env.AGENT_LINK_CODEX_AUTO_SYNC === "0" || cancelled()) return;
     const now = Date.now();
-    for (const [id, at] of attempts) if (now - at >= 10_000) attempts.delete(id);
-    for (const row of codexBacklog.all()) {
-      const id = String(row.thread_id);
-      if (attempts.has(id) || codexRunning.has(id)) continue;
-      try { await syncOffline(engine, id, "codex", cancelled); }
-      catch (error) {
-        // An open Codex session is expected to defer the automatic write.
-        if (!String(error).includes("Cannot acquire exclusive writer lease")) warn(`[codex sync] ${id}: ${String(error)}`);
-      } finally { attempts.set(id, Date.now()); }
-      break;
+    const pending = new Set(codexBacklog.all().map((row) => String(row.thread_id)));
+    for (const id of attempts.keys()) if (!pending.has(id)) attempts.delete(id);
+    // Take the least recently tried eligible thread, so a permanently locked one cannot starve others.
+    const id = [...pending].filter((id) => !codexRunning.has(id) && (attempts.get(id)?.retryAt ?? 0) <= now)
+      .sort((a, b) => (attempts.get(a)?.at ?? 0) - (attempts.get(b)?.at ?? 0))[0];
+    if (!id) return;
+    const attempt: Attempt = { at: now, retryAt: 0, locked: attempts.get(id)?.locked };
+    attempts.set(id, attempt);
+    try {
+      await syncOffline(engine, id, "codex", cancelled, undefined, () => { attempt.locked = true; });
+      attempts.delete(id);
+    } catch (error) {
+      if (error instanceof WriterBusy || cancelled()) return;
+      attempt.error = error instanceof Error ? error.message : String(error);
+      attempt.retryAt = Date.now() + 10_000;
+      warn(`[codex sync] ${id}: ${attempt.error}`);
     }
   }
-  return { adapters, scan, piHistory, piSync, codexHistory, syncOffline, syncCodexBacklog, project: mirrorPublisher(db, piRoot, codexHome, !!piSessionOverride) };
+  return { adapters, scan, piHistory, piSync, codexHistory, syncOffline, syncCodexBacklog, backfillStatus, project: mirrorPublisher(db, piRoot, codexHome, !!piSessionOverride, agentEnabled) };
 }

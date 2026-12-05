@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
+import type { Stats } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
 import type { NativeTurn, ToolEvent, Turn } from "./types.js";
+import { readJsonlLines } from "../core/jsonl.js";
 import { normalizeWorkspace } from "../core/workspace.js";
 
 interface CodexMeta { id: string; cwd: string; modelProvider?: string; version?: string; historyMode?: string }
@@ -109,6 +111,12 @@ export async function createCodexSession(
   return session;
 }
 
+function codexMirrorAnswer(turn: Turn): string {
+  return turn.assistant_text +
+    (turn.tool_digest.length ? "\n\n```text\n" + turn.tool_digest.join("\n") + "\n```" : "") +
+    `\n<!-- agent-link:${turn.turn_id} -->`;
+}
+
 export function encodeCodexTurn(turn: Turn, session: Pick<CodexSession, "cwd" | "model"> &
   Partial<Pick<CodexSession, "ordinal" | "id" | "historyMode">>): string {
   const date = new Date(turn.created_at);
@@ -123,9 +131,7 @@ export function encodeCodexTurn(turn: Turn, session: Pick<CodexSession, "cwd" | 
     type: "message", role, content: [{ type, text }],
   });
   const user = turn.user_text;
-  const assistant = turn.assistant_text +
-    (turn.tool_digest.length ? "\n\n```text\n" + turn.tool_digest.join("\n") + "\n```" : "") +
-    `\n<!-- agent-link:${turn.turn_id} -->`;
+  const assistant = codexMirrorAnswer(turn);
   const context = { turn_id, root_turn_id: turn_id, cwd: session.cwd, model: session.model,
     approval_policy: "never", sandbox_policy: { type: "read-only" }, summary: "auto" };
   const started = { root_turn_id: turn_id, started_at, collaboration_mode_kind: "default" };
@@ -147,6 +153,64 @@ export function encodeCodexTurn(turn: Turn, session: Pick<CodexSession, "cwd" | 
     message("user", "input_text", user) + event("user_message", { message: user, images: [], text_elements: [] }) +
     message("assistant", "output_text", assistant) + event("agent_message", { message: assistant }) +
     event("task_complete", { last_agent_message: assistant, started_at, completed_at: started_at });
+}
+
+export async function matchesPaginatedCodexMirror(path: string, info: Stats, sessionId: string, workspace: string,
+  turnIds: string[], readTurn: (id: string) => Promise<Turn>): Promise<boolean> {
+  // shortcut: accept only a fully mirrored history, until rewritten native turns and write ledgers can be verified too.
+  let offset = 0;
+  let ordinal = 0;
+  let turnIndex = 0;
+  let step = 0;
+  let turnId: string;
+  let user: string;
+  let assistant: string;
+  const exactText = (content: unknown, kind: string, text: string) => Array.isArray(content) && content.length === 1 &&
+    content[0]?.type === kind && content[0].text === text && (!content[0].text_elements || content[0].text_elements.length === 0);
+  for await (const line of readJsonlLines(path, 0, info)) {
+    if (!line.text) return false;
+    const { type, payload, ordinal: index } = JSON.parse(line.text);
+    if (!payload || index !== ordinal++) return false;
+    offset = line.endOffset;
+    if (index === 0) {
+      if (type !== "session_meta") return false;
+      continue;
+    }
+    if (step === 0 && type === "event_msg" && payload.type === "thread_settings_applied" && payload.thread_id === sessionId) continue;
+    switch (step) {
+      case 0: {
+        if (!turnIds[turnIndex] || type !== "turn_context" || typeof payload.turn_id !== "string" || !payload.turn_id ||
+            typeof payload.cwd !== "string" || normalizeWorkspace(payload.cwd) !== workspace) return false;
+        const turn = await readTurn(turnIds[turnIndex]);
+        if (turn.origin_agent === "codex") return false;
+        turnId = payload.turn_id;
+        user = turn.user_text;
+        assistant = codexMirrorAnswer(turn);
+        break;
+      }
+      case 1:
+        if (type !== "event_msg" || payload.type !== "task_started" || payload.turn_id !== turnId!) return false;
+        break;
+      case 2:
+      case 4:
+        if (type !== "response_item" || payload.type !== "message" || payload.role !== (step === 2 ? "user" : "assistant") ||
+            !exactText(payload.content, step === 2 ? "input_text" : "output_text", step === 2 ? user! : assistant!)) return false;
+        break;
+      case 3:
+      case 5:
+        if (type !== "event_msg" || payload.type !== "item_completed" || payload.thread_id !== sessionId || payload.turn_id !== turnId! ||
+            payload.item?.type !== (step === 3 ? "UserMessage" : "AgentMessage") ||
+            !exactText(payload.item.content, step === 3 ? "text" : "Text", step === 3 ? user! : assistant!)) return false;
+        break;
+      case 6:
+        if (type !== "event_msg" || payload.type !== "task_complete" || payload.turn_id !== turnId! ||
+            payload.last_agent_message !== assistant!) return false;
+        turnIndex++;
+        break;
+    }
+    step = (step + 1) % 7;
+  }
+  return offset === info.size && step === 0 && turnIndex === turnIds.length;
 }
 
 export function codexDefaults(home: string, cwd: string) {

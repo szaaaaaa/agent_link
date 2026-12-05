@@ -8,7 +8,8 @@ import { readJsonlLines } from "../core/jsonl.js";
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
-export function mirrorPublisher(db: DatabaseSync, piRoot: string, codexHome: string, piUsesSharedDir: boolean) {
+export function mirrorPublisher(db: DatabaseSync, piRoot: string, codexHome: string, piUsesSharedDir: boolean,
+  enabled: (agent: "pi" | "codex") => boolean) {
   const context = db.prepare(`SELECT t.title, t.head_turn_id, w.raw_path FROM threads t
     JOIN workspaces w ON w.workspace_key = t.workspace_key AND w.enabled = 1 WHERE t.thread_id = ?`);
   const bindings = db.prepare("SELECT * FROM bindings WHERE thread_id = ? AND agent IN ('pi', 'codex')");
@@ -56,6 +57,8 @@ export function mirrorPublisher(db: DatabaseSync, piRoot: string, codexHome: str
     const { raw_path: cwd, title, head_turn_id: head } = ctx;
     const existing = bindings.all(threadId);
     for (const binding of existing) {
+      const agent = binding.agent === "pi" ? "pi" : "codex";
+      if (!enabled(agent)) continue;
       const path = String(binding.native_path);
       if (binding.mirror_pending === 1) {
         await publish(path, String(binding.native_file_key), Number(binding.last_byte_offset));
@@ -75,8 +78,8 @@ export function mirrorPublisher(db: DatabaseSync, piRoot: string, codexHome: str
         }
       }
     }
-    const agent = !existing.some((b) => b.agent === "pi") ? "pi"
-      : !existing.some((b) => b.agent === "codex") ? "codex" : null;
+    const agent = (["pi", "codex"] as const).find((candidate) =>
+      enabled(candidate) && !existing.some((binding) => binding.agent === candidate));
     if (!agent || !allow()) return;
 
     const configuredRoot = agent === "pi" ? piRoot : codexHome;
@@ -116,6 +119,7 @@ export function mirrorPublisher(db: DatabaseSync, piRoot: string, codexHome: str
         else previous = `al_${id}_a`;
       }
       await file.sync();
+      if (!enabled(agent)) return;
       const stat = await file.stat();
       const key = `${stat.dev}:${stat.ino}`;
       const baseline = await engine.readTurn(threadId, head);

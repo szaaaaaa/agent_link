@@ -23,7 +23,7 @@ async function until(probe, description, timeout = 6000) {
 
 function sandbox(t) {
   const root = mkdtempSync(join(tmpdir(), "al-ah-"));
-  const env = { ...process.env, AGENT_LINK_HOME: root, AGENT_LINK_AGY_FIRST_INVOCATION: "0",
+  const env = { ...process.env, HOME: root, USERPROFILE: root, AGENT_LINK_HOME: root, AGENT_LINK_AGY_FIRST_INVOCATION: "0",
     PI_CODING_AGENT_DIR: join(root, "pi"), PI_CODING_AGENT_SESSION_DIR: join(root, "pi", "sessions"),
     CODEX_HOME: join(root, "codex") };
   let daemon;
@@ -63,8 +63,9 @@ function sandbox(t) {
 const step = (step_index, type, content) => JSON.stringify({ step_index, type, status: "DONE", content }) + "\n";
 const user = (i, text) => step(i, "USER_INPUT", `<USER_REQUEST>\n${text}\n</USER_REQUEST>`);
 const answer = (i, text) => step(i, "PLANNER_RESPONSE", text);
+const receipt = (step_index, text) => JSON.stringify({ step_index, type: "SYSTEM_MESSAGE", status: "DONE", source: "SYSTEM_SDK",
+  content: "<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n" + text }) + "\n";
 const history = (reply) => reply.injectSteps?.[0]?.systemMessage.systemMessage ?? "";
-const markdown = (reply) => reply.injectSteps?.[0]?.systemMessage.metadata?.user_markdown ?? "";
 
 function window(workspace, id) {
   const path = join(workspace, id, "transcript.jsonl");
@@ -94,17 +95,13 @@ test("Hook CLI links explicitly, rejects cross-workspace history, and keeps old 
   assert.equal(box.sql("SELECT * FROM threads").length, 0);
   const aThread = await putTurn(box, first, "A confidential sample");
   const bThread = await putTurn(box, other, "B only");
-  const hint = await box.call("SessionStart", next);
-  assert.equal(history(hint), "");
-  assert.match(markdown(hint), /A confidential sample/);
-  assert.doesNotMatch(markdown(hint), /B only/);
+  assert.deepEqual(await box.call("SessionStart", next), {});
   assert.equal(box.sql("SELECT * FROM bindings WHERE native_session_id = 'next'").length, 0);
 
   const denied = `#link ${aThread.thread_id}`;
   appendFileSync(other.transcriptPath, user(2, denied));
   const reject = await box.call("PreInvocation", { ...other, invocationNum: 0, lastUserInput: denied });
-  assert.equal(history(reject), "");
-  assert.match(markdown(reject), /没有唯一匹配/);
+  assert.deepEqual(reject, {});
   assert.equal(box.sql("SELECT thread_id FROM bindings WHERE native_session_id = 'other'")[0].thread_id, bThread.thread_id);
 
   const former = await putTurn(box, next, "Keep this standalone");
@@ -113,21 +110,61 @@ test("Hook CLI links explicitly, rejects cross-workspace history, and keeps old 
   assert.deepEqual(await box.call("PreInvocation", { ...next, invocationNum: 1, lastUserInput: link }), {});
   const linked = await box.call("PreInvocation", { ...next, invocationNum: 0, lastUserInput: link });
   assert.match(history(linked), /Answer to A confidential sample/);
+  assert.deepEqual(linked.injectSteps, [{ systemMessage: { systemMessage: history(linked) } }]);
   assert.doesNotMatch(history(linked), /Keep this standalone|B only/);
   assert.deepEqual(await box.call("PreInvocation", { ...next, invocationNum: 0, lastUserInput: link }), {});
-  assert.equal(box.sql("SELECT thread_id FROM bindings WHERE native_session_id = 'next'")[0].thread_id, aThread.thread_id);
-  assert.equal(box.sql("SELECT * FROM turns WHERE thread_id = ?", former.thread_id).length, 1);
-  appendFileSync(next.transcriptPath, answer(3, "Rebound reply"));
+  const bound = () => box.sql("SELECT thread_id, last_seen_turn_id FROM bindings WHERE native_session_id = 'next'")[0];
+  assert.equal(bound().thread_id, former.thread_id);
+  const status = await request(box.root, "status", a);
+  assert.equal(status.threads.find((row) => row.thread_id === aThread.thread_id).antigravity_delivery_pending, 1);
+  appendFileSync(next.transcriptPath, answer(3, history(linked)));
+  await box.call("Stop", { ...next, terminationReason: "NO_TOOL_CALL" });
+  await until(() => bound().last_seen_turn_id !== former.head_turn_id, "closed unconfirmed turn");
+  assert.equal(bound().thread_id, former.thread_id, "a marker in an assistant reply is not a receipt");
+  assert.equal(box.sql("SELECT * FROM turns WHERE thread_id = ?", aThread.thread_id).length, 1);
+
+  appendFileSync(next.transcriptPath, user(4, link));
+  const retry = history(await box.call("PreInvocation", { ...next, invocationNum: 0, lastUserInput: link }));
+  assert.match(retry, /Answer to A confidential sample/);
+  assert.notEqual(retry, history(linked));
+  await box.stop(); await box.start();
+  assert.equal(bound().thread_id, former.thread_id, "restarting does not confirm a pending rebind");
+  appendFileSync(next.transcriptPath, receipt(5, retry) + answer(6, "Rebound reply"));
   await box.call("Stop", { ...next, terminationReason: "model_stop" });
   const rebound = await until(() => box.sql("SELECT parent_turn_id FROM turns WHERE thread_id = ? AND parent_turn_id IS NOT NULL",
     aThread.thread_id)[0], "rebound turn");
   assert.equal(rebound.parent_turn_id, aThread.head_turn_id);
+  assert.equal(bound().thread_id, aThread.thread_id);
+  assert.equal(box.sql("SELECT * FROM turns WHERE thread_id = ?", former.thread_id).length, 2);
 
   const req = "Fresh after displacement";
   const displaced = await putTurn(box, first, req, 2);
   assert.notEqual(displaced.thread_id, aThread.thread_id);
   assert.equal(displaced.title, req);
   assert.equal(box.sql("SELECT * FROM turns WHERE thread_id = ?", displaced.thread_id).length, 1);
+});
+
+test("a delayed rebind does not displace a target that has advanced", async (t) => {
+  const box = sandbox(t);
+  const work = join(box.root, "work");
+  mkdirSync(work);
+  const original = window(work, "original"), candidate = window(work, "candidate");
+  await box.start(); await box.watch(work);
+  const target = await putTurn(box, original, "Target baseline");
+  const link = `#link ${target.thread_id}`;
+  appendFileSync(candidate.transcriptPath, user(0, link));
+  const sent = history(await box.call("PreInvocation", { ...candidate, invocationNum: 0, lastUserInput: link }));
+  assert.match(sent, /Answer to Target baseline/);
+
+  await putTurn(box, original, "Advance in the original window", 2);
+  await until(() => box.sql("SELECT head_turn_id FROM threads WHERE thread_id = ?", target.thread_id)[0].head_turn_id !==
+    target.head_turn_id, "target advanced");
+  appendFileSync(candidate.transcriptPath, receipt(1, sent) + answer(2, "Late rebind response"));
+  await box.call("Stop", { ...candidate, terminationReason: "NO_TOOL_CALL" });
+  const standalone = await until(() => box.sql("SELECT thread_id FROM bindings WHERE native_session_id = 'candidate'")[0], "standalone turn");
+  assert.notEqual(standalone.thread_id, target.thread_id);
+  assert.equal(box.sql("SELECT native_session_id FROM bindings WHERE thread_id = ? AND agent = 'antigravity'",
+    target.thread_id)[0].native_session_id, original.conversationId);
 });
 
 test("normal Stop persists while the daemon is unavailable, and recovery respects the captured EOF", async (t) => {
@@ -186,4 +223,20 @@ test("Antigravity injects only unread turns and reports Git drift once per user 
   writeFileSync(file, "changed in the same turn\n");
   assert.deepEqual(await box.call("PreInvocation", { ...request, invocationNum: 1 }), {});
   assert.deepEqual(await box.call("PreInvocation", request), {});
+  const bound = () => box.sql("SELECT last_seen_turn_id FROM bindings WHERE agent = 'antigravity'")[0];
+  assert.equal(bound().last_seen_turn_id, initial.head_turn_id);
+  appendFileSync(w.transcriptPath, receipt(3, text));
+  await box.call("Stop", { ...w, terminationReason: "USER_CANCELED" });
+  assert.equal(bound().last_seen_turn_id, initial.head_turn_id);
+
+  appendFileSync(w.transcriptPath, user(4, "Next question"));
+  const resent = history(await box.call("PreInvocation", { ...w, invocationNum: 0, lastUserInput: "Next question" }));
+  assert.match(resent, /Only this new Codex answer/);
+  appendFileSync(w.transcriptPath, receipt(5, resent) + answer(6, "Follow-up"));
+  await box.call("Stop", { ...w, terminationReason: "NO_TOOL_CALL" });
+  const codexTurn = box.sql("SELECT turn_id FROM turns WHERE origin_agent = 'codex'")[0];
+  const followup = await until(() => box.sql(
+    "SELECT turn_id, parent_turn_id FROM turns WHERE origin_agent = 'antigravity' AND parent_turn_id IS NOT NULL")[0], "confirmed receipt");
+  assert.equal(followup.parent_turn_id, codexTurn.turn_id);
+  assert.equal(bound().last_seen_turn_id, followup.turn_id);
 });

@@ -16,6 +16,15 @@ export async function resolveCodexCli(): Promise<string> {
   for (const path of candidates) {
     if (isAbsolute(path) && /\.(?:exe|[cm]?js)$/i.test(path) && (await lstat(path).catch(() => null))?.isFile()) return path;
   }
+  if (!configured && process.platform === "win32") {
+    try {
+      const root = execFileSync("powershell.exe", ["-NoProfile", "-Command",
+        "(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation"],
+      { encoding: "utf8", windowsHide: true, timeout: 4000 }).trim();
+      const backend = join(root, "app", "resources", "codex.exe");
+      if (isAbsolute(backend) && (await lstat(backend).catch(() => null))?.isFile()) return backend;
+    } catch { /* Another desktop distribution may require a manual file selection. */ }
+  }
   throw new Error("Codex CLI not found; set AGENT_LINK_CODEX_CLI to its absolute executable or JS launcher path");
 }
 
